@@ -32,6 +32,7 @@ from .jobs import router as jobs_router
 from .parse_jobs import router as parse_jobs_router
 from .parse_results import router as parse_results_router
 from .lineage import router as lineage_router
+from .mcp_endpoint import router as mcp_router
 from .readiness import Check, default_checks, generation_status, run_checks
 
 API_VERSION = "0.1.0"
@@ -91,6 +92,7 @@ def create_app(settings: Settings | None = None, checks: dict[str, Check] | None
     app.include_router(benchmark_review_router)
     app.include_router(benchmark_external_router)
     app.include_router(run_reviews_router)
+    app.include_router(mcp_router)
     app.include_router(workspace_router)
 
     configure_openapi(app)
