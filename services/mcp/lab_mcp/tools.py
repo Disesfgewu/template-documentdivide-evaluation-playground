@@ -830,7 +830,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_estimate_run,
-            annotations=_WRITE,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_generate_questions",

@@ -82,6 +82,7 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(tools_by_name["lab_list_skills"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools_by_name["lab_get_skill"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools_by_name["lab_health_status"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["lab_estimate_run"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools_by_name["lab_generate_questions"]["annotations"]["readOnlyHint"])
         self.assertFalse(tools_by_name["lab_submit_answers"]["annotations"]["readOnlyHint"])
         self.assertTrue(tools_by_name["lab_freeze_benchmark"]["annotations"]["destructiveHint"])
