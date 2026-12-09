@@ -424,21 +424,42 @@ def _terminate_and_reap(proc: subprocess.Popen[Any], grace_s: float = 1.0) -> Op
     return proc.poll()
 
 
+_CONTINUATION_DELIMITED_RE = re.compile(rb"[^\s\"'`]+")
+_CONTINUATION_IDENT_RE = re.compile(rb"[A-Za-z0-9_-]+")
+
+
+def _strip_redacted_continuation(chunk: bytes, kind: str) -> tuple[bytes, Optional[str]]:
+    if not chunk:
+        return chunk, kind
+    pattern = _CONTINUATION_IDENT_RE if kind == "token_ident" else _CONTINUATION_DELIMITED_RE
+    m = pattern.match(chunk)
+    if m is None:
+        return chunk, None
+    if m.end() == len(chunk):
+        return b"", kind
+    return chunk[m.end() :], None
+
+
 def _redact_bytes_window(
     raw: bytes,
     secret_token: Optional[str],
     *,
     limit_start: Optional[int] = None,
-) -> bytes:
-    """Redact credentials whose match starts before ``limit_start`` without corrupting incomplete trailing matches."""
+) -> tuple[bytes, Optional[str]]:
+    """Redact credentials starting before ``limit_start`` and report if an active credential reaches EOF."""
     if not raw:
-        return raw
-    spans: list[tuple[int, int, bytes]] = []
+        return raw, None
+    spans: list[tuple[int, int, bytes, Optional[str]]] = []
     for m in SECRET_REDACT_BYTES_RE.finditer(raw):
         if limit_start is not None and m.start() >= limit_start:
             continue
-        repl = (m.group(1) + b"[REDACTED]") if m.group(1) else b"[REDACTED]"
-        spans.append((m.start(), m.end(), repl))
+        if m.group(1):
+            repl = m.group(1) + b"[REDACTED]"
+            kind: Optional[str] = "delimited"
+        else:
+            repl = b"[REDACTED]"
+            kind = "token_ident"
+        spans.append((m.start(), m.end(), repl, kind))
     if secret_token and len(secret_token) >= 6:
         sec_bytes = secret_token.encode("utf-8", errors="ignore")
         if sec_bytes:
@@ -447,23 +468,28 @@ def _redact_bytes_window(
                 idx = raw.find(sec_bytes, start)
                 if idx == -1 or (limit_start is not None and idx >= limit_start):
                     break
-                spans.append((idx, idx + len(sec_bytes), b"[REDACTED]"))
+                spans.append((idx, idx + len(sec_bytes), b"[REDACTED]", None))
                 start = idx + len(sec_bytes)
     if not spans:
-        return raw
+        return raw, None
     spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
     out = bytearray()
     pos = 0
-    for s_start, s_end, repl in spans:
+    open_tail_kind: Optional[str] = None
+    for s_start, s_end, repl, kind in spans:
         if s_start < pos:
             if s_end > pos:
                 pos = s_end
+                if s_end == len(raw) and kind is not None:
+                    open_tail_kind = kind
             continue
         out.extend(raw[pos:s_start])
         out.extend(repl)
         pos = s_end
+        if s_end == len(raw) and kind is not None:
+            open_tail_kind = kind
     out.extend(raw[pos:])
-    return bytes(out)
+    return bytes(out), open_tail_kind
 
 
 def _append_redacted_line(
@@ -542,6 +568,7 @@ def _run_subprocess_worker(
                 sel = None
 
         pending = bytearray()
+        redacting_kind: Optional[str] = None
         timed_out = False
         cancelled = False
 
@@ -573,7 +600,10 @@ def _run_subprocess_worker(
                     eof = True
 
             if chunk:
-                pending.extend(chunk)
+                if redacting_kind is not None:
+                    chunk, redacting_kind = _strip_redacted_continuation(chunk, redacting_kind)
+                if chunk:
+                    pending.extend(chunk)
                 while True:
                     nl_idx = pending.find(b"\n")
                     if nl_idx == -1:
@@ -582,13 +612,17 @@ def _run_subprocess_worker(
                     del pending[: nl_idx + 1]
                     total_bytes = _append_redacted_line(line_bytes, lines, total_bytes, secret_token)
                 while len(pending) > MAX_PENDING_BYTES:
-                    redacted_pending = bytearray(_redact_bytes_window(bytes(pending), secret_token, limit_start=MAX_LINE_BYTES))
-                    cut = min(MAX_LINE_BYTES, len(redacted_pending))
-                    while cut > 1 and (redacted_pending[cut - 1] & 0xC0) == 0x80:
+                    redacted_bytes, open_tail_kind = _redact_bytes_window(bytes(pending), secret_token, limit_start=MAX_LINE_BYTES)
+                    if open_tail_kind is not None:
+                        redacting_kind = open_tail_kind
+                    pending = bytearray(redacted_bytes)
+                    if len(pending) <= MAX_PENDING_BYTES:
+                        break
+                    cut = min(MAX_LINE_BYTES, len(pending))
+                    while cut > 1 and (pending[cut - 1] & 0xC0) == 0x80:
                         cut -= 1
-                    part = bytes(redacted_pending[:cut])
-                    del redacted_pending[:cut]
-                    pending = redacted_pending
+                    part = bytes(pending[:cut])
+                    del pending[:cut]
                     total_bytes = _append_redacted_line(part, lines, total_bytes, secret_token)
                 with _RUNS_LOCK:
                     if job_id in _RUNS:
@@ -598,7 +632,8 @@ def _run_subprocess_worker(
                 break
 
         if pending:
-            redacted_tail = bytearray(_redact_bytes_window(bytes(pending), secret_token, limit_start=None))
+            redacted_tail_bytes, _ = _redact_bytes_window(bytes(pending), secret_token, limit_start=None)
+            redacted_tail = bytearray(redacted_tail_bytes)
             while len(redacted_tail) > MAX_LINE_BYTES:
                 cut = MAX_LINE_BYTES
                 while cut > 1 and (redacted_tail[cut - 1] & 0xC0) == 0x80:

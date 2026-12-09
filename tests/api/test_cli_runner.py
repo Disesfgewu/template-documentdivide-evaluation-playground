@@ -337,6 +337,35 @@ class CliRunnerApiTests(unittest.TestCase):
         self.assertNotIn(secret_val, concatenated)
         self.assertIn("[REDACTED]", concatenated)
 
+        # Oversized Bearer credential (>4096 bytes) spanning multiple reads must redact all suffix bytes
+        job_long_bearer = str(uuid.uuid4())
+        cli_runner._RUNS[job_long_bearer] = {
+            "job_id": job_long_bearer,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-long-bearer",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        long_expr = "import sys; sys.stdout.write('prefix Bearer ' + 'Z' * 5000 + ' after\\n'); sys.stdout.flush()"
+        cli_runner._run_subprocess_worker(
+            job_long_bearer,
+            [sys.executable, "-c", long_expr],
+            cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+            5.0,
+            "tok-123456",
+        )
+        long_joined = "\n".join(cli_runner._RUNS[job_long_bearer]["output_tail"])
+        self.assertEqual(long_joined, "prefix Bearer [REDACTED] after")
+
         # Early stdout closure must still wait up to full deadline without premature 5s timeout
         job_early_eof = str(uuid.uuid4())
         cli_runner._RUNS[job_early_eof] = {
