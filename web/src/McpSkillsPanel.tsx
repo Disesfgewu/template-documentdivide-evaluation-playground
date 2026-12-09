@@ -225,7 +225,7 @@ export function McpSkillsPanel({
   }, [connectMcp, loadCliStatus]);
 
   useEffect(() => {
-    if (!cliJob || cliJob.status !== "running") return;
+    if (!cliJob || (cliJob.status !== "running" && cliJob.status !== "cancelling")) return;
     const timer = setInterval(() => {
       void (async () => {
         const res = await getCliRun(cliJob.job_id, { token, projectId, fetchFn });
@@ -925,14 +925,20 @@ export function McpSkillsPanel({
             type="button"
             style={btnPrimary}
             data-testid="btn-start-cli-run"
-            disabled={cliRunBusy || cliJob?.status === "running" || !token.trim() || !isProjectValid}
+            disabled={cliRunBusy || cliJob?.status === "running" || cliJob?.status === "cancelling" || !token.trim() || !isProjectValid}
             onClick={() => void handleStartCliRun()}
           >
             {cliRunBusy ? "啟動中…" : "一鍵啟動本地 CLI 自動執行"}
           </button>
-          {cliJob?.status === "running" && (
-            <button type="button" style={btnSecondary} data-testid="btn-cancel-cli-run" onClick={() => void handleCancelCliRun()}>
-              取消執行
+          {(cliJob?.status === "running" || cliJob?.status === "cancelling") && (
+            <button
+              type="button"
+              style={btnSecondary}
+              data-testid="btn-cancel-cli-run"
+              disabled={cliJob.status === "cancelling"}
+              onClick={() => void handleCancelCliRun()}
+            >
+              {cliJob.status === "cancelling" ? "中止中…" : "取消執行"}
             </button>
           )}
           {cliJob && (

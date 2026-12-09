@@ -9,9 +9,11 @@ Skills manually: from the Web UI they can:
 """
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
+import selectors
 import shutil
 import signal
 import subprocess
@@ -49,15 +51,49 @@ MAX_CONCURRENT_RUNS = 2
 MAX_STORED_RUNS = 200
 MAX_OUTPUT_LINES = 200
 MAX_OUTPUT_BYTES = 64 * 1024
+MAX_LINE_BYTES = 1000
+MAX_CHUNK_BYTES = 4096
+MAX_PENDING_BYTES = 2048
+ACTIVE_JOB_STATUSES = frozenset({"running", "cancelling"})
 DEFAULT_TIMEOUT_S = 300
 MAX_TIMEOUT_S = 900
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 VALID_API_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:\[\]-]{1,128}(?:/[A-Za-z0-9._/-]*)?$")
 SECRET_REDACT_RE = re.compile(r"(Bearer\s+|LAB_API_TOKEN=)([^\s\"'`]+)|(lab_act_[A-Za-z0-9_-]+)", re.IGNORECASE)
+_CLI_ENV_ALLOWLIST = (
+    "PATH",
+    "HOME",
+    "USER",
+    "LOGNAME",
+    "SHELL",
+    "TERM",
+    "COLORTERM",
+    "TMPDIR",
+    "TEMP",
+    "TMP",
+    "LANG",
+    "LC_ALL",
+    "LC_CTYPE",
+    "XDG_CONFIG_HOME",
+    "XDG_DATA_HOME",
+    "XDG_CACHE_HOME",
+    "XDG_STATE_HOME",
+    "XDG_RUNTIME_DIR",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "REQUESTS_CA_BUNDLE",
+    "NODE_EXTRA_CA_CERTS",
+    "HTTP_PROXY",
+    "HTTPS_PROXY",
+    "NO_PROXY",
+    "http_proxy",
+    "https_proxy",
+    "no_proxy",
+)
 
 _RUNS_LOCK = threading.Lock()
 _RUNS: dict[str, dict[str, Any]] = {}
-_ACTIVE_PROCS: dict[str, subprocess.Popen[str]] = {}
+_ACTIVE_PROCS: dict[str, subprocess.Popen[bytes]] = {}
 
 
 def _is_enabled() -> bool:
@@ -115,9 +151,24 @@ def _validate_logical_id(logical_id: str) -> str:
     return logical_id
 
 
+def _build_base_env() -> dict[str, str]:
+    """Construct an explicit minimal environment without server secrets/DB URLs/provider keys."""
+    env = {k: os.environ[k] for k in _CLI_ENV_ALLOWLIST if k in os.environ}
+    env["PYTHONUNBUFFERED"] = "1"
+    return env
+
+
+def _build_cli_env(api_url: str, token: str, project_id: uuid.UUID) -> dict[str, str]:
+    env = _build_base_env()
+    env["LAB_API_URL"] = api_url
+    env["LAB_API_TOKEN"] = token
+    env["LAB_PROJECT_ID"] = str(project_id)
+    return env
+
+
 def _probe_version(binary_path: str) -> Optional[str]:
     try:
-        cp = subprocess.run([binary_path, "--version"], capture_output=True, text=True, timeout=4, check=False)
+        cp = subprocess.run([binary_path, "--version"], env=_build_base_env(), capture_output=True, text=True, timeout=4, check=False)
         line = (cp.stdout or cp.stderr or "").strip().splitlines()
         return line[0][:80] if line else None
     except Exception:
@@ -126,7 +177,7 @@ def _probe_version(binary_path: str) -> Optional[str]:
 
 def _probe_mcp_registered(cli_name: str, binary_path: str) -> bool:
     try:
-        cp = subprocess.run([binary_path, "mcp", "list"], capture_output=True, text=True, timeout=8, check=False)
+        cp = subprocess.run([binary_path, "mcp", "list"], env=_build_base_env(), capture_output=True, text=True, timeout=8, check=False)
         out = (cp.stdout or "") + "\n" + (cp.stderr or "")
         return MCP_SERVER_NAME in out or ("document-eval-playground" in out)
     except Exception:
@@ -324,77 +375,243 @@ def _snapshot_job(job: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _signal_process_group(proc: subprocess.Popen[Any], sig: int) -> None:
+    try:
+        os.killpg(proc.pid, sig)
+    except (ProcessLookupError, PermissionError, OSError):
+        try:
+            proc.send_signal(sig)
+        except (ProcessLookupError, OSError):
+            pass
+
+
+def _terminate_and_reap(proc: subprocess.Popen[Any], grace_s: float = 1.0) -> Optional[int]:
+    if proc.poll() is not None:
+        return proc.returncode
+    _signal_process_group(proc, signal.SIGTERM)
+    try:
+        return proc.wait(timeout=grace_s)
+    except subprocess.TimeoutExpired:
+        _signal_process_group(proc, signal.SIGKILL)
+        try:
+            return proc.wait(timeout=2.0)
+        except subprocess.TimeoutExpired:
+            return proc.poll()
+
+
+def _append_redacted_line(
+    raw_bytes: bytes,
+    lines: deque[str],
+    total_bytes: int,
+    secret_token: Optional[str],
+) -> int:
+    if total_bytes >= MAX_OUTPUT_BYTES:
+        return total_bytes
+    text = raw_bytes.decode("utf-8", errors="replace").rstrip("\r\n")
+    safe = redact_cli_output(text, secret_token)[:MAX_LINE_BYTES]
+    lines.append(safe)
+    return total_bytes + len(safe.encode("utf-8", errors="replace"))
+
+
+def _is_cancel_requested(job_id: str) -> bool:
+    with _RUNS_LOCK:
+        job = _RUNS.get(job_id)
+        return bool(job and job.get("cancel_requested"))
+
+
 def _run_subprocess_worker(
     job_id: str,
     cmd: list[str],
     env: dict[str, str],
-    timeout_s: int,
+    timeout_s: float,
     secret_token: Optional[str],
 ) -> None:
     lines: deque[str] = deque(maxlen=MAX_OUTPUT_LINES)
     total_bytes = 0
-    proc: Optional[subprocess.Popen[str]] = None
+    proc: Optional[subprocess.Popen[bytes]] = None
+    sel: Optional[selectors.BaseSelector] = None
     try:
+        if _is_cancel_requested(job_id):
+            with _RUNS_LOCK:
+                if job_id in _RUNS:
+                    _RUNS[job_id]["status"] = "cancelled"
+                    _RUNS[job_id]["summary"] = "cancelled by user"
+                    _RUNS[job_id]["finished_at"] = time.monotonic()
+            return
+
         proc = subprocess.Popen(
             cmd,
             cwd=str(REPO_ROOT),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
-            text=True,
-            errors="replace",
+            bufsize=0,
             start_new_session=True,
         )
         with _RUNS_LOCK:
             _ACTIVE_PROCS[job_id] = proc
+            early_cancel = bool(_RUNS.get(job_id, {}).get("cancel_requested"))
 
-        deadline = time.monotonic() + timeout_s
+        if early_cancel:
+            _terminate_and_reap(proc)
+            with _RUNS_LOCK:
+                if job_id in _RUNS:
+                    _RUNS[job_id]["status"] = "cancelled"
+                    _RUNS[job_id]["summary"] = "cancelled by user"
+                    _RUNS[job_id]["finished_at"] = time.monotonic()
+            return
+
+        deadline = time.monotonic() + float(timeout_s)
         assert proc.stdout is not None
-        for raw_line in proc.stdout:
-            safe = redact_cli_output(raw_line.rstrip("\r\n"), secret_token)
-            if total_bytes < MAX_OUTPUT_BYTES:
-                lines.append(safe[:1000])
-                total_bytes += len(safe)
+        fd: Optional[int] = None
+        try:
+            fd = proc.stdout.fileno()
+            sel = selectors.DefaultSelector()
+            sel.register(fd, selectors.EVENT_READ)
+        except (ValueError, io.UnsupportedOperation, AttributeError, OSError):
+            fd = None
+            if sel is not None:
+                sel.close()
+                sel = None
+
+        pending = bytearray()
+        timed_out = False
+        cancelled = False
+
+        while True:
+            if _is_cancel_requested(job_id):
+                cancelled = True
+                break
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                timed_out = True
+                break
+
+            chunk = b""
+            eof = False
+            if sel is not None and fd is not None:
+                events = sel.select(timeout=min(0.1, remaining))
+                if events:
+                    try:
+                        chunk = os.read(fd, MAX_CHUNK_BYTES)
+                    except BlockingIOError:
+                        chunk = b""
+                    if not chunk:
+                        eof = True
+                elif proc.poll() is not None:
+                    eof = True
+            else:
+                chunk = proc.stdout.read(MAX_CHUNK_BYTES) or b""
+                if not chunk:
+                    eof = True
+
+            if chunk:
+                pending.extend(chunk)
+                while True:
+                    nl_idx = pending.find(b"\n")
+                    if nl_idx == -1:
+                        break
+                    line_bytes = bytes(pending[:nl_idx])
+                    del pending[: nl_idx + 1]
+                    total_bytes = _append_redacted_line(line_bytes, lines, total_bytes, secret_token)
+                while len(pending) > MAX_PENDING_BYTES:
+                    part = bytes(pending[:MAX_LINE_BYTES])
+                    del pending[:MAX_LINE_BYTES]
+                    total_bytes = _append_redacted_line(part, lines, total_bytes, secret_token)
+                with _RUNS_LOCK:
+                    if job_id in _RUNS:
+                        _RUNS[job_id]["output_tail"] = list(lines)
+
+            if eof:
+                break
+
+        if pending:
+            while len(pending) > MAX_LINE_BYTES:
+                part = bytes(pending[:MAX_LINE_BYTES])
+                del pending[:MAX_LINE_BYTES]
+                total_bytes = _append_redacted_line(part, lines, total_bytes, secret_token)
+            if pending:
+                total_bytes = _append_redacted_line(bytes(pending), lines, total_bytes, secret_token)
+                pending.clear()
+
+        if cancelled or _is_cancel_requested(job_id):
+            _terminate_and_reap(proc)
             with _RUNS_LOCK:
                 if job_id in _RUNS:
                     _RUNS[job_id]["output_tail"] = list(lines)
-            if time.monotonic() > deadline:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-                with _RUNS_LOCK:
-                    if job_id in _RUNS:
-                        _RUNS[job_id]["status"] = "failed"
-                        _RUNS[job_id]["summary"] = f"CLI run exceeded timeout ({timeout_s}s)"
-                        _RUNS[job_id]["finished_at"] = time.monotonic()
-                return
+                    _RUNS[job_id]["status"] = "cancelled"
+                    _RUNS[job_id]["summary"] = "cancelled by user"
+                    _RUNS[job_id]["finished_at"] = time.monotonic()
+            return
 
-        rc = proc.wait(timeout=5)
+        if timed_out:
+            _terminate_and_reap(proc)
+            with _RUNS_LOCK:
+                if job_id in _RUNS:
+                    _RUNS[job_id]["output_tail"] = list(lines)
+                    _RUNS[job_id]["status"] = "failed"
+                    _RUNS[job_id]["summary"] = f"CLI run exceeded timeout ({timeout_s}s)"
+                    _RUNS[job_id]["finished_at"] = time.monotonic()
+            return
+
+        wait_budget = max(0.1, min(5.0, deadline - time.monotonic()))
+        try:
+            rc = proc.wait(timeout=wait_budget)
+        except subprocess.TimeoutExpired:
+            _terminate_and_reap(proc)
+            with _RUNS_LOCK:
+                if job_id in _RUNS:
+                    _RUNS[job_id]["output_tail"] = list(lines)
+                    _RUNS[job_id]["status"] = "cancelled" if _RUNS[job_id].get("cancel_requested") else "failed"
+                    _RUNS[job_id]["summary"] = "cancelled by user" if _RUNS[job_id].get("cancel_requested") else f"CLI run exceeded timeout ({timeout_s}s)"
+                    _RUNS[job_id]["finished_at"] = time.monotonic()
+            return
+
         with _RUNS_LOCK:
             if job_id in _RUNS:
                 job = _RUNS[job_id]
-                if job["status"] != "cancelled":
+                job["output_tail"] = list(lines)
+                if job.get("cancel_requested"):
+                    job["status"] = "cancelled"
+                    job["summary"] = "cancelled by user"
+                else:
                     job["status"] = "succeeded" if rc == 0 else "failed"
                     job["exit_code"] = rc
-                    job["output_tail"] = list(lines)
                     job["summary"] = (lines[-1] if lines else ("completed" if rc == 0 else f"exited with code {rc}"))[:240]
-                    job["finished_at"] = time.monotonic()
+                job["finished_at"] = time.monotonic()
     except Exception as exc:
+        if proc is not None:
+            _terminate_and_reap(proc)
         safe_err = redact_cli_output(str(exc), secret_token)
         with _RUNS_LOCK:
-            if job_id in _RUNS and _RUNS[job_id]["status"] != "cancelled":
-                _RUNS[job_id]["status"] = "failed"
-                _RUNS[job_id]["summary"] = safe_err[:240]
-                _RUNS[job_id]["finished_at"] = time.monotonic()
+            if job_id in _RUNS:
+                job = _RUNS[job_id]
+                if job.get("cancel_requested"):
+                    job["status"] = "cancelled"
+                    job["summary"] = "cancelled by user"
+                else:
+                    job["status"] = "failed"
+                    job["summary"] = safe_err[:240]
+                job["finished_at"] = time.monotonic()
     finally:
-        if proc is not None and proc.stdout is not None:
+        if sel is not None:
             try:
-                proc.stdout.close()
+                sel.close()
             except Exception:
                 pass
+        if proc is not None:
+            if proc.poll() is None:
+                _terminate_and_reap(proc)
+            if proc.stdout is not None:
+                try:
+                    proc.stdout.close()
+                except Exception:
+                    pass
         with _RUNS_LOCK:
             _ACTIVE_PROCS.pop(job_id, None)
+            if job_id in _RUNS and _RUNS[job_id]["status"] in ACTIVE_JOB_STATUSES:
+                _RUNS[job_id]["status"] = "cancelled" if _RUNS[job_id].get("cancel_requested") else "failed"
+                _RUNS[job_id]["finished_at"] = time.monotonic()
 
 
 def _do_install_mcp(
@@ -412,7 +629,7 @@ def _do_install_mcp(
     if not binary:
         raise ApiError(409, "cli_not_installed", f"Local CLI '{req.cli}' was not found on PATH")
     cmd = _install_command(req.cli, binary, api_url)
-    cp = subprocess.run(cmd, cwd=str(REPO_ROOT), capture_output=True, text=True, timeout=15, check=False)
+    cp = subprocess.run(cmd, cwd=str(REPO_ROOT), env=_build_base_env(), capture_output=True, text=True, timeout=15, check=False)
     combined = redact_cli_output(((cp.stdout or "") + "\n" + (cp.stderr or "")).strip())
     if cp.returncode != 0:
         raise ApiError(502, "mcp_install_failed", f"{req.cli} mcp add failed with code {cp.returncode}", details={"output": combined[:1000]})
@@ -445,11 +662,11 @@ def _do_start_run(
         raise ApiError(409, "cli_not_installed", f"Local CLI '{req.cli}' was not found on PATH")
 
     with _RUNS_LOCK:
-        active = sum(1 for j in _RUNS.values() if j["status"] == "running")
+        active = sum(1 for j in _RUNS.values() if j["status"] in ACTIVE_JOB_STATUSES)
         if active >= MAX_CONCURRENT_RUNS:
             raise ApiError(429, "too_many_cli_runs", f"At most {MAX_CONCURRENT_RUNS} local CLI runs may execute concurrently")
         if len(_RUNS) >= MAX_STORED_RUNS:
-            for old_id in [k for k, v in _RUNS.items() if v["status"] != "running"][: len(_RUNS) - MAX_STORED_RUNS + 1]:
+            for old_id in [k for k, v in _RUNS.items() if v["status"] not in ACTIVE_JOB_STATUSES][: len(_RUNS) - MAX_STORED_RUNS + 1]:
                 _RUNS.pop(old_id, None)
         job_id = str(uuid.uuid4())
         started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
@@ -461,6 +678,7 @@ def _do_start_run(
             "logical_id": req.logical_id,
             "revision": req.revision,
             "status": "running",
+            "cancel_requested": False,
             "exit_code": None,
             "started_monotonic": time.monotonic(),
             "finished_at": None,
@@ -471,10 +689,7 @@ def _do_start_run(
 
     prompt = _build_skill_prompt(req, project_id)
     cmd = _build_run_command(req.cli, binary, prompt, api_url)
-    env = dict(os.environ)
-    env["LAB_API_URL"] = api_url
-    env["LAB_API_TOKEN"] = token
-    env["LAB_PROJECT_ID"] = str(project_id)
+    env = _build_cli_env(api_url, token, project_id)
 
     t = threading.Thread(
         target=_run_subprocess_worker,
@@ -505,21 +720,20 @@ def _do_get_run(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.
 
 def _do_cancel_run(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.UUID, job_id: str) -> dict[str, Any]:
     _authorize_builder(conn, project_id, actor_id)
+    proc_to_signal: Optional[subprocess.Popen[bytes]] = None
     with _RUNS_LOCK:
         job = _RUNS.get(job_id)
         if job is None or job["project_id"] != str(project_id):
             raise ApiError(404, "not_found", "cli run job not found")
-        proc = _ACTIVE_PROCS.get(job_id)
-        if job["status"] == "running":
-            job["status"] = "cancelled"
-            job["summary"] = "cancelled by user"
-            job["finished_at"] = time.monotonic()
-            if proc is not None:
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
-        return _snapshot_job(job)
+        if job["status"] in ACTIVE_JOB_STATUSES:
+            job["cancel_requested"] = True
+            job["status"] = "cancelling"
+            job["summary"] = "cancelling..."
+            proc_to_signal = _ACTIVE_PROCS.get(job_id)
+        snap = _snapshot_job(job)
+    if proc_to_signal is not None:
+        _signal_process_group(proc_to_signal, signal.SIGTERM)
+    return snap
 
 
 def _format_markdown_report(report: dict[str, Any]) -> str:

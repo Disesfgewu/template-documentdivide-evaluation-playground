@@ -1,6 +1,7 @@
 """Unit tests for packaged CLI runner, one-click MCP installer, and Run Scoring Report endpoints."""
 from __future__ import annotations
 
+import io
 import os
 import sys
 import time
@@ -112,10 +113,13 @@ class CliRunnerApiTests(unittest.TestCase):
         class _FakeProc:
             def __init__(self) -> None:
                 self.pid = 999999
-                self.stdout = iter([
-                    f"Starting MCP client with Bearer {outer.token}\n",
-                    "LAB_API_TOKEN=lab_act_secret_xyz completed question generation\n",
-                ])
+                self.returncode: int | None = 0
+                self.stdout = io.BytesIO(
+                    f"Starting MCP client with Bearer {outer.token}\nLAB_API_TOKEN=lab_act_secret_xyz completed question generation\n".encode("utf-8")
+                )
+
+            def poll(self) -> int | None:
+                return self.returncode
 
             def wait(self, timeout=5) -> int:
                 return 0
@@ -123,6 +127,14 @@ class CliRunnerApiTests(unittest.TestCase):
         outer = self
         fake_proc = _FakeProc()
         with (
+            patch.dict(
+                os.environ,
+                {
+                    "LAB_DATABASE_URL": "postgresql://leaked:secret@db/lab",
+                    "LAB_AUTH_SECRET": "leaked-signing-secret",
+                    "OPENAI_API_KEY": "sk-leaked-provider-key",
+                },
+            ),
             patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
             patch("lab_api.cli_runner.shutil.which", return_value="/usr/local/bin/claude"),
             patch("lab_api.cli_runner.subprocess.Popen", return_value=fake_proc) as mock_popen,
@@ -134,14 +146,18 @@ class CliRunnerApiTests(unittest.TestCase):
             )
             self.assertEqual(r_start.status_code, 202, r_start.text)
             job_id = r_start.json()["job_id"]
-            # Live token passed strictly in env, NEVER in argv
+            # Live token passed strictly in env, NEVER in argv; server secrets isolated from subprocess env
             self.assertNotIn(self.token, " ".join(mock_popen.call_args.args[0]))
-            self.assertEqual(mock_popen.call_args.kwargs["env"]["LAB_API_TOKEN"], self.token)
+            child_env = mock_popen.call_args.kwargs["env"]
+            self.assertEqual(child_env["LAB_API_TOKEN"], self.token)
+            self.assertNotIn("LAB_DATABASE_URL", child_env)
+            self.assertNotIn("LAB_AUTH_SECRET", child_env)
+            self.assertNotIn("OPENAI_API_KEY", child_env)
 
             for _ in range(40):
                 poll = self.client.get(f"/api/v1/cli-runner/runs/{job_id}", headers=self.headers)
                 self.assertEqual(poll.status_code, 200)
-                if poll.json()["status"] != "running":
+                if poll.json()["status"] not in {"running", "cancelling"}:
                     break
                 time.sleep(0.02)
 
@@ -155,6 +171,96 @@ class CliRunnerApiTests(unittest.TestCase):
 
             cancel = self.client.post(f"/api/v1/cli-runner/runs/{job_id}/cancel", headers=self.headers)
             self.assertEqual(cancel.status_code, 200)
+
+    def test_silent_timeout_unbounded_output_and_sigkill_cancellation(self) -> None:
+        from lab_api import cli_runner
+
+        cli_runner._RUNS.clear()
+        job_timeout = str(uuid.uuid4())
+        cli_runner._RUNS[job_timeout] = {
+            "job_id": job_timeout,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-timeout",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        # Silent process emitting zero output must still time out promptly
+        cli_runner._run_subprocess_worker(
+            job_timeout,
+            [sys.executable, "-c", "import time; time.sleep(10)"],
+            cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+            0.35,
+            "tok-123456",
+        )
+        self.assertEqual(cli_runner._RUNS[job_timeout]["status"], "failed")
+        self.assertIn("exceeded timeout", cli_runner._RUNS[job_timeout]["summary"])
+
+        # Huge single line without newlines must stay bounded cleanly
+        job_huge = str(uuid.uuid4())
+        cli_runner._RUNS[job_huge] = {
+            "job_id": job_huge,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-huge",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        cli_runner._run_subprocess_worker(
+            job_huge,
+            [sys.executable, "-c", "import sys; sys.stdout.write('A' * (256 * 1024)); sys.stdout.flush()"],
+            cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+            5.0,
+            "tok-123456",
+        )
+        self.assertEqual(cli_runner._RUNS[job_huge]["status"], "succeeded")
+        total_stored = sum(len(line) for line in cli_runner._RUNS[job_huge]["output_tail"])
+        self.assertLessEqual(total_stored, cli_runner.MAX_OUTPUT_BYTES + cli_runner.MAX_LINE_BYTES)
+        self.assertTrue(all(len(line) <= cli_runner.MAX_LINE_BYTES for line in cli_runner._RUNS[job_huge]["output_tail"]))
+
+        # Process trapping SIGTERM must escalate to SIGKILL upon cancel
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner.shutil.which", return_value=sys.executable),
+            patch(
+                "lab_api.cli_runner._build_run_command",
+                return_value=[sys.executable, "-c", "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(10)"],
+            ),
+        ):
+            r_start = self.client.post(
+                "/api/v1/cli-runner/runs",
+                headers=self.headers,
+                json={"cli": "codex", "workflow": "question_gen", "logical_id": "bench-sigkill", "question_count": 2},
+            )
+            self.assertEqual(r_start.status_code, 202, r_start.text)
+            cancel_id = r_start.json()["job_id"]
+            time.sleep(0.15)
+            r_cancel = self.client.post(f"/api/v1/cli-runner/runs/{cancel_id}/cancel", headers=self.headers)
+            self.assertEqual(r_cancel.status_code, 200)
+            self.assertIn(r_cancel.json()["status"], {"cancelling", "cancelled"})
+            for _ in range(60):
+                poll = self.client.get(f"/api/v1/cli-runner/runs/{cancel_id}", headers=self.headers)
+                if poll.json()["status"] == "cancelled":
+                    break
+                time.sleep(0.05)
+            self.assertEqual(poll.json()["status"], "cancelled")
+        cli_runner._RUNS.clear()
 
     def test_report_endpoint_outputs_json_and_markdown_with_gold_isolation(self) -> None:
         run_id = uuid.uuid4()

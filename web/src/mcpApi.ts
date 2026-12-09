@@ -303,7 +303,7 @@ export type CliRunJob = {
   workflow: CliWorkflow;
   logical_id: string;
   revision: number;
-  status: "running" | "succeeded" | "failed" | "cancelled";
+  status: "running" | "cancelling" | "succeeded" | "failed" | "cancelled";
   exit_code: number | null;
   elapsed_seconds: number;
   started_at: string;
