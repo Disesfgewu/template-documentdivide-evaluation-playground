@@ -25,11 +25,32 @@ CREATE TRIGGER run_score_reviews_append_only BEFORE UPDATE OR DELETE ON run_scor
     FOR EACH ROW EXECUTE FUNCTION append_only_guard();
 
 CREATE FUNCTION run_score_reviews_guard() RETURNS trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path = public, pg_temp AS $$
+DECLARE
+    raw_actor text;
+    v_actor   uuid;
 BEGIN
-    IF NOT EXISTS (SELECT 1 FROM project_members WHERE project_id = NEW.project_id AND actor_id = NEW.actor_id AND role IN ('owner', 'maintainer')) THEN
-        RAISE EXCEPTION 'only a project owner or maintainer may record a reviewed score' USING ERRCODE = 'insufficient_privilege';
+    raw_actor := NULLIF(current_setting('lab.actor_id', true), '');
+    IF raw_actor IS NULL THEN
+        RAISE EXCEPTION 'only an authenticated project owner or maintainer may record a reviewed score' USING ERRCODE = 'insufficient_privilege';
+    END IF;
+    BEGIN
+        v_actor := raw_actor::uuid;
+    EXCEPTION WHEN invalid_text_representation THEN
+        RAISE EXCEPTION 'only an authenticated project owner or maintainer may record a reviewed score' USING ERRCODE = 'insufficient_privilege';
+    END;
+    IF v_actor <> NEW.actor_id OR NOT lab_can_write_gold(NEW.project_id) THEN
+        RAISE EXCEPTION 'only an authenticated project owner or maintainer may record a reviewed score' USING ERRCODE = 'insufficient_privilege';
     END IF;
     RETURN NEW;
 END $$;
 CREATE TRIGGER run_score_reviews_guard BEFORE INSERT ON run_score_reviews
     FOR EACH ROW EXECUTE FUNCTION run_score_reviews_guard();
+
+ALTER TABLE run_score_reviews ENABLE ROW LEVEL SECURITY;
+ALTER TABLE run_score_reviews FORCE ROW LEVEL SECURITY;
+CREATE POLICY run_score_reviews_select_gold ON run_score_reviews
+    FOR SELECT
+    USING (lab_can_write_gold(project_id));
+CREATE POLICY run_score_reviews_insert_gold ON run_score_reviews
+    FOR INSERT
+    WITH CHECK (lab_can_write_gold(project_id) AND NULLIF(current_setting('lab.actor_id', true), '') = actor_id::text);
