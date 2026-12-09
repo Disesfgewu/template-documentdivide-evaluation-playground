@@ -1,0 +1,197 @@
+"""Unit tests for packaged CLI runner, one-click MCP installer, and Run Scoring Report endpoints."""
+from __future__ import annotations
+
+import os
+import sys
+import time
+import unittest
+import uuid
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
+
+_REPO = Path(__file__).resolve().parents[2]
+for _sub in (_REPO, _REPO / "db", _REPO / "services" / "api", _REPO / "services" / "parser", _REPO / "services" / "mcp", _REPO / "contracts"):
+    if _sub.exists() and str(_sub) not in sys.path:
+        sys.path.insert(0, str(_sub))
+
+from fastapi.testclient import TestClient
+
+from lab_api.auth import get_signing_secret, issue_actor_token
+from lab_api.config import load_settings
+from lab_api.documents import get_db, get_store
+from lab_api.main import create_app
+from lab_db.repo import Decision, PermissionDenied
+
+
+class CliRunnerApiTests(unittest.TestCase):
+    def setUp(self) -> None:
+        env = {
+            "LAB_ENV": "test",
+            "LAB_PROVIDER_MODE": "mock",
+            "LAB_DATABASE_URL": "postgresql://lab:secret@127.0.0.1:1/lab",
+            "LAB_ARTIFACT_ROOT": "/tmp/test-artifacts",
+            "LAB_AUTH_SECRET": "test-auth-secret-1234",
+        }
+        with patch.dict(os.environ, env, clear=True):
+            self.settings = load_settings()
+        self.app = create_app(self.settings, checks={})
+        self.mock_conn = MagicMock()
+        self.mock_store = MagicMock()
+        self.app.dependency_overrides[get_db] = lambda: self.mock_conn
+        self.app.dependency_overrides[get_store] = lambda: self.mock_store
+        self.client = TestClient(self.app)
+        self.actor_id = uuid.uuid4()
+        self.project_id = uuid.uuid4()
+        self.token = issue_actor_token(self.actor_id, get_signing_secret(self.settings))
+        self.headers = {
+            "Authorization": f"Bearer {self.token}",
+            "X-Project-Id": str(self.project_id),
+        }
+
+    def test_status_detects_clis_without_leaking_tokens_or_host_paths(self) -> None:
+        with (
+            patch("lab_api.cli_runner.shutil.which", side_effect=lambda n: f"/usr/local/bin/{n}" if n in ("claude", "codex") else None),
+            patch("lab_api.cli_runner.subprocess.run") as mock_run,
+        ):
+            mock_run.side_effect = [
+                SimpleNamespace(returncode=0, stdout="2.1.337 (Claude Code)\n", stderr=""),
+                SimpleNamespace(returncode=0, stdout="document_eval_playground: connected\n", stderr=""),
+                SimpleNamespace(returncode=0, stdout="codex-cli 0.173.0\n", stderr=""),
+                SimpleNamespace(returncode=0, stdout="No MCP servers configured\n", stderr=""),
+            ]
+            res = self.client.get("/api/v1/cli-runner/status")
+        self.assertEqual(res.status_code, 200, res.text)
+        body = res.json()
+        self.assertTrue(body["enabled"])
+        by_cli = {c["cli"]: c for c in body["clis"]}
+        self.assertTrue(by_cli["claude"]["installed"])
+        self.assertTrue(by_cli["claude"]["mcp_installed"])
+        self.assertTrue(by_cli["codex"]["installed"])
+        self.assertFalse(by_cli["codex"]["mcp_installed"])
+        self.assertFalse(by_cli["agy"]["installed"])
+        self.assertNotIn("/usr/local/bin", res.text)
+
+    def test_install_mcp_rejects_disallowed_cli_and_participant_role_and_redacts_secrets(self) -> None:
+        with patch("lab_api.cli_runner.authorize", side_effect=PermissionDenied("participant cannot manage builds")):
+            r_forbid = self.client.post("/api/v1/cli-runner/install-mcp", headers=self.headers, json={"cli": "codex"})
+            self.assertEqual(r_forbid.status_code, 403)
+
+        with patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)):
+            r_bad_cli = self.client.post("/api/v1/cli-runner/install-mcp", headers=self.headers, json={"cli": "bash"})
+            self.assertEqual(r_bad_cli.status_code, 400)
+
+            r_bad_url = self.client.post(
+                "/api/v1/cli-runner/install-mcp",
+                headers=self.headers,
+                json={"cli": "codex", "api_url": "http://127.0.0.1:8000;rm -rf /"},
+            )
+            self.assertEqual(r_bad_url.status_code, 400)
+
+            with (
+                patch("lab_api.cli_runner.shutil.which", return_value="/usr/local/bin/codex"),
+                patch("lab_api.cli_runner.subprocess.run") as mock_run,
+            ):
+                mock_run.return_value = SimpleNamespace(
+                    returncode=0,
+                    stdout=f"Added document_eval_playground with Bearer {self.token}\n",
+                    stderr="",
+                )
+                r_ok = self.client.post("/api/v1/cli-runner/install-mcp", headers=self.headers, json={"cli": "codex"})
+        self.assertEqual(r_ok.status_code, 200, r_ok.text)
+        data = r_ok.json()
+        self.assertTrue(data["installed"])
+        self.assertNotIn(self.token, r_ok.text)
+        self.assertIn("[REDACTED]", data["output"])
+        # Confirm shell=False list invocation & placeholder env in args (no live token in argv!)
+        called_args = mock_run.call_args.args[0]
+        self.assertEqual(called_args[0:4], ["/usr/local/bin/codex", "mcp", "add", "document_eval_playground"])
+        self.assertNotIn(self.token, " ".join(called_args))
+
+    def test_start_poll_and_cancel_cli_run_with_secret_redaction(self) -> None:
+        class _FakeProc:
+            def __init__(self) -> None:
+                self.pid = 999999
+                self.stdout = iter([
+                    f"Starting MCP client with Bearer {outer.token}\n",
+                    "LAB_API_TOKEN=lab_act_secret_xyz completed question generation\n",
+                ])
+
+            def wait(self, timeout=5) -> int:
+                return 0
+
+        outer = self
+        fake_proc = _FakeProc()
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner.shutil.which", return_value="/usr/local/bin/claude"),
+            patch("lab_api.cli_runner.subprocess.Popen", return_value=fake_proc) as mock_popen,
+        ):
+            r_start = self.client.post(
+                "/api/v1/cli-runner/runs",
+                headers=self.headers,
+                json={"cli": "claude", "workflow": "question_gen", "logical_id": "bench-1", "question_count": 5},
+            )
+            self.assertEqual(r_start.status_code, 202, r_start.text)
+            job_id = r_start.json()["job_id"]
+            # Live token passed strictly in env, NEVER in argv
+            self.assertNotIn(self.token, " ".join(mock_popen.call_args.args[0]))
+            self.assertEqual(mock_popen.call_args.kwargs["env"]["LAB_API_TOKEN"], self.token)
+
+            for _ in range(40):
+                poll = self.client.get(f"/api/v1/cli-runner/runs/{job_id}", headers=self.headers)
+                self.assertEqual(poll.status_code, 200)
+                if poll.json()["status"] != "running":
+                    break
+                time.sleep(0.02)
+
+            final = poll.json()
+            self.assertEqual(final["status"], "succeeded")
+            self.assertEqual(final["exit_code"], 0)
+            joined = "\n".join(final["output_tail"])
+            self.assertNotIn(self.token, joined)
+            self.assertNotIn("lab_act_secret_xyz", joined)
+            self.assertIn("[REDACTED]", joined)
+
+            cancel = self.client.post(f"/api/v1/cli-runner/runs/{job_id}/cancel", headers=self.headers)
+            self.assertEqual(cancel.status_code, 200)
+
+    def test_report_endpoint_outputs_json_and_markdown_with_gold_isolation(self) -> None:
+        run_id = uuid.uuid4()
+        fake_results = {
+            "run_id": str(run_id),
+            "evaluation": {"id": str(uuid.uuid4()), "grader_revision": "g1+llm-judge-1", "status": "provisional", "created_at": "2026-12-09T00:00:00Z"},
+            "scale": "0-100",
+            "provisional": True,
+            "metrics": [
+                {"metric_name": "correctness", "scored": 10, "not_applicable": 0, "pending": 0, "error": 0, "mean": 85.0},
+                {"metric_name": "faithfulness", "scored": 10, "not_applicable": 0, "pending": 0, "error": 0, "mean": 92.5},
+            ],
+            "submissions": {"answered": 10, "abstained_by_model": 0, "no_answer_retrieval_only": 0, "method_failures": {}},
+            "source_checks": {"total": 10, "found": 9, "not_found": 1, "page_without_text": 0, "excluded_from_judge": 1},
+            "judge": {"judged_questions": 10, "questions_with_a_contradicted_fact": 1, "rejudge_eligible_errors": 0, "model": "haiku", "prompt_revision": "judge-v3.1"},
+            "retrieval_gold": {"fact_level_questions": 10, "page_level_questions": 0},
+            "excluded_questions": [],
+        }
+        with (
+            patch("lab_api.cli_runner._authorize_results", return_value=(self.project_id, uuid.uuid4())),
+            patch("lab_api.cli_runner._get_results", return_value=fake_results),
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="participant", condition=None)),
+        ):
+            r_json = self.client.get(f"/api/v1/runs/{run_id}/report", headers=self.headers)
+            self.assertEqual(r_json.status_code, 200, r_json.text)
+            body = r_json.json()
+            self.assertFalse(body["contains_gold"])
+            self.assertIsNone(body["submission_items"])
+            self.assertIsNone(body["reviews_summary"])
+            self.assertEqual(len(body["metrics"]), 2)
+
+            r_md = self.client.get(f"/api/v1/runs/{run_id}/report?format=markdown", headers=self.headers)
+            self.assertEqual(r_md.status_code, 200)
+            self.assertIn("text/markdown", r_md.headers["content-type"])
+            self.assertIn("correctness", r_md.text)
+            self.assertIn("85.00", r_md.text)
+
+
+if __name__ == "__main__":
+    unittest.main()

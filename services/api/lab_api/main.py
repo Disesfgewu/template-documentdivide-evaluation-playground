@@ -19,6 +19,7 @@ from .benchmark_method import router as benchmark_method_router
 from .benchmark_review import router as benchmark_review_router
 from .workspace import router as workspace_router
 from .benchmark_external import router as benchmark_external_router
+from .cli_runner import router as cli_runner_router
 from .fact_scopes import router as fact_scopes_router
 from .run_reviews import router as run_reviews_router
 from .benchmarks import router as benchmarks_router
@@ -92,6 +93,7 @@ def create_app(settings: Settings | None = None, checks: dict[str, Check] | None
     app.include_router(benchmark_method_router)
     app.include_router(benchmark_review_router)
     app.include_router(benchmark_external_router)
+    app.include_router(cli_runner_router)
     app.include_router(fact_scopes_router)
     app.include_router(run_reviews_router)
     app.include_router(mcp_router)
