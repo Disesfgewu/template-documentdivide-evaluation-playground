@@ -157,6 +157,14 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         notif_only = await server.handle_request([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
         self.assertIsNone(notif_only)
 
+        ping_notif_only = await server.handle_request([{"jsonrpc": "2.0", "method": "ping"}])
+        self.assertIsNone(ping_notif_only)
+
+        invalid_batch = await server.handle_request([{}])
+        self.assertIsInstance(invalid_batch, list)
+        assert isinstance(invalid_batch, list)
+        self.assertEqual(invalid_batch[0]["error"]["code"], -32600)
+
         mixed_res = await server.handle_request([
             {"jsonrpc": "2.0", "id": 10, "method": "ping"},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
@@ -167,11 +175,12 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r["id"] for r in mixed_res], [10, 11])
         self.assertEqual(mixed_res[1]["result"]["structuredContent"]["count"], 3)
 
-        self.assertTrue(is_allowed_origin(None, "api.example.com"))
-        self.assertTrue(is_allowed_origin("http://localhost:5173", "127.0.0.1:8000"))
-        self.assertTrue(is_allowed_origin("https://app.example.com", "app.example.com"))
-        self.assertFalse(is_allowed_origin("https://evil.example", "127.0.0.1:8000"))
-        self.assertFalse(is_allowed_origin("null", "127.0.0.1:8000"))
+        self.assertTrue(is_allowed_origin(None))
+        self.assertTrue(is_allowed_origin("http://localhost:5173"))
+        self.assertTrue(is_allowed_origin("https://app.example.com:8443", extra_origins_env="https://app.example.com:8443"))
+        self.assertFalse(is_allowed_origin("http://app.example.com", extra_origins_env="https://app.example.com:8443"))
+        self.assertFalse(is_allowed_origin("https://evil.example"))
+        self.assertFalse(is_allowed_origin("null"))
 
         with patch.dict(os.environ, {"LAB_API_TOKEN": "lab_act_server_secret", "LAB_PROJECT_ID": "00000000-0000-0000-0000-000000000001"}):
             http_client = LabApiClient(allow_env_token=False)

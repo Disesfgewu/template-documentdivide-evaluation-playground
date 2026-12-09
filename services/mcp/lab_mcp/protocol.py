@@ -21,15 +21,15 @@ SERVER_INFO = {
 
 def is_allowed_origin(
     origin: Optional[str],
-    host_header: Optional[str] = None,
     *,
     extra_origins_env: Optional[str] = None,
 ) -> bool:
     """Validate HTTP Origin per MCP 2025-03-26 Streamable HTTP transport rules.
 
     Non-browser callers that omit ``Origin`` are permitted; if ``Origin`` is sent,
-    it must be ``http``/``https`` and match either ``LAB_MCP_ALLOWED_ORIGINS``,
-    a loopback host (localhost / 127.0.0.1 / ::1), or the request ``Host`` hostname.
+    it must be ``http``/``https`` and match either ``LAB_MCP_ALLOWED_ORIGINS``
+    (exact ``scheme://host[:port]``) or a loopback host (localhost / 127.0.0.1 / ::1).
+    Untrusted ``Host`` headers are never used for authorization.
     """
     if origin is None:
         return True
@@ -44,19 +44,12 @@ def is_allowed_origin(
         return False
 
     env_val = extra_origins_env if extra_origins_env is not None else os.environ.get("LAB_MCP_ALLOWED_ORIGINS", "")
-    configured = {item.strip().rstrip("/") for item in env_val.split(",") if item.strip()}
-    normalized_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    configured = {item.strip().rstrip("/").lower() for item in env_val.split(",") if item.strip()}
+    normalized_origin = f"{parsed.scheme.lower()}://{parsed.netloc.lower()}".rstrip("/")
     if normalized_origin in configured:
         return True
     if parsed.hostname.lower() in LOOPBACK_HOSTS:
         return True
-    if host_header:
-        try:
-            host_parsed = urlsplit(f"http://{host_header.strip()}")
-            if host_parsed.hostname and parsed.hostname.lower() == host_parsed.hostname.lower():
-                return True
-        except ValueError:
-            pass
     return False
 
 PROMPTS = [
@@ -151,11 +144,14 @@ class McpServer:
     ) -> Optional[dict[str, Any]]:
         if not isinstance(msg, dict):
             return _err(None, -32600, "Invalid Request: expected JSON object")
+        has_id = "id" in msg
         req_id = msg.get("id")
-        is_notification = "id" not in msg or req_id is None
-        if msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
-            return None if is_notification else _err(req_id, -32600, "Invalid Request: missing jsonrpc 2.0 or method")
+        if has_id and req_id is not None and (isinstance(req_id, bool) or not isinstance(req_id, (str, int))):
+            return _err(None, -32600, "Invalid Request: id must be string, integer, or null")
+        if msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str) or not msg.get("method"):
+            return _err(req_id if has_id else None, -32600, "Invalid Request: missing jsonrpc 2.0 or method")
 
+        is_notification = not has_id
         method = msg["method"]
         params = msg.get("params")
         if params is None:
@@ -163,6 +159,24 @@ class McpServer:
         if not isinstance(params, dict):
             return None if is_notification else _err(req_id, -32602, "Invalid params: expected object")
 
+        resp = await self._dispatch_method(
+            req_id,
+            method,
+            params,
+            token=token,
+            default_project_id=default_project_id,
+        )
+        return None if is_notification else resp
+
+    async def _dispatch_method(
+        self,
+        req_id: Any,
+        method: str,
+        params: dict[str, Any],
+        *,
+        token: Optional[str] = None,
+        default_project_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any]]:
         if method == "notifications/initialized" or method.startswith("notifications/"):
             return None
         if method == "ping":

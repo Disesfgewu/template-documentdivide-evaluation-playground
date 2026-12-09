@@ -72,7 +72,7 @@ def run_http_server(server: McpServer, host: str, port: int) -> int:
             self.wfile.write(encoded)
 
         def _check_origin(self) -> bool:
-            if is_allowed_origin(self.headers.get("Origin"), self.headers.get("Host")):
+            if is_allowed_origin(self.headers.get("Origin")):
                 return True
             self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Forbidden Origin"}})
             return False

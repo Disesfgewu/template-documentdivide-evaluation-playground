@@ -92,10 +92,17 @@ class McpHttpEndpointTests(unittest.TestCase):
     def test_origin_validation_batches_and_get_405(self) -> None:
         evil = self.client.post(
             "/api/v1/mcp",
-            headers={"Origin": "https://evil.example"},
+            headers={"Origin": "https://evil.example", "Host": "evil.example"},
             json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
         )
         self.assertEqual(evil.status_code, 403)
+
+        invalid_batch = self.client.post("/api/v1/mcp", json=[{}])
+        self.assertEqual(invalid_batch.status_code, 200)
+        self.assertEqual(invalid_batch.json()[0]["error"]["code"], -32600)
+
+        ping_notif = self.client.post("/api/v1/mcp", json=[{"jsonrpc": "2.0", "method": "ping"}])
+        self.assertEqual(ping_notif.status_code, 202)
 
         local = self.client.post(
             "/api/v1/mcp",

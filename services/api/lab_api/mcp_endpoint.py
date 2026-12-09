@@ -91,7 +91,7 @@ def _extract_bearer(header_value: Optional[str]) -> Optional[str]:
 
 async def mcp_get_handler(request: Request) -> JSONResponse:
     """Reject GET /api/v1/mcp with 405 per MCP Streamable HTTP when SSE is disabled."""
-    if not is_allowed_origin(request.headers.get("origin"), request.headers.get("host")):
+    if not is_allowed_origin(request.headers.get("origin")):
         return JSONResponse(
             status_code=403,
             content={"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Forbidden Origin"}},
@@ -105,7 +105,7 @@ async def mcp_get_handler(request: Request) -> JSONResponse:
 
 async def mcp_handler(request: Request) -> Response:
     """Handle an MCP 2025-03-26 JSON-RPC 2.0 request or batch over HTTP."""
-    if not is_allowed_origin(request.headers.get("origin"), request.headers.get("host")):
+    if not is_allowed_origin(request.headers.get("origin")):
         return JSONResponse(
             status_code=403,
             content={"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Forbidden Origin"}},
