@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { fetchApiStatus, type ApiStatus, type GenerationStatus } from "./status";
 import { DocumentOperator } from "./DocumentOperator";
+import { McpSkillsPanel } from "./McpSkillsPanel";
 import { Workflow } from "./Workflow";
 
 export function App({
@@ -12,10 +13,10 @@ export function App({
   load?: () => Promise<ApiStatus>;
   fetchFn?: typeof fetch;
   triggerSave?: (blob: Blob, filename: string) => void;
-  initialTab?: "operator" | "workflow";
+  initialTab?: "operator" | "workflow" | "mcp";
 }) {
   const [status, setStatus] = useState<ApiStatus>({ kind: "loading" });
-  const [activeTab, setActiveTab] = useState<"operator" | "workflow">(initialTab);
+  const [activeTab, setActiveTab] = useState<"operator" | "workflow" | "mcp">(initialTab);
 
   useEffect(() => {
     let alive = true;
@@ -44,10 +45,15 @@ export function App({
         <button type="button" className="tab" aria-pressed={activeTab === "operator"} onClick={() => setActiveTab("operator")}>
           文件操作員
         </button>
+        <button type="button" className="tab" aria-pressed={activeTab === "mcp"} onClick={() => setActiveTab("mcp")}>
+          MCP &amp; Skills
+        </button>
       </nav>
 
       {activeTab === "operator" ? (
         <DocumentOperator fetchFn={fetchFn} triggerSave={triggerSave} />
+      ) : activeTab === "mcp" ? (
+        <McpSkillsPanel fetchFn={fetchFn} />
       ) : (
         <Workflow fetchFn={fetchFn} />
       )}

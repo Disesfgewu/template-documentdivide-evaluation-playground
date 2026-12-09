@@ -25,6 +25,10 @@
 !scoring/lab_scoring/**
 !services/api/lab_api
 !services/api/lab_api/**
+!services/mcp/lab_mcp
+!services/mcp/lab_mcp/**
+!skills
+!skills/**
 !services/worker/agentflow
 !services/worker/agentflow/**
 

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "document-eval-playground": {
+      "command": "./scripts/mcp-server.sh",
+      "args": [],
+      "env": {
+        "LAB_API_URL": "${LAB_API_URL:-http://127.0.0.1:8000}",
+        "LAB_API_TOKEN": "${LAB_API_TOKEN}",
+        "LAB_PROJECT_ID": "${LAB_PROJECT_ID}"
+      }
+    }
+  }
+}

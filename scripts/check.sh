@@ -9,7 +9,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-SUITES=(governance api api-db worker parser web contracts fixtures db db-unit scoring)
+SUITES=(governance api api-db mcp worker parser web contracts fixtures db db-unit scoring)
 scope=auto
 base=origin/main
 selected=()
@@ -29,7 +29,8 @@ suite_for_base() {
     # Shared test/CI infrastructure affects every suite.
     .github/*|scripts/*|tools/governance/run_tests.py) echo "${SUITES[*]}";;
     tools/governance/go_test_report.py) echo "governance worker";;
-    services/api/*|tests/api/*) echo "api api-db";;
+    services/api/*|tests/api/*) echo "api api-db mcp";;
+    services/mcp/*|tests/mcp/*|skills/*|.mcp.json|scripts/mcp-server.sh) echo "mcp api";;
     tests/api_db/*|deploy/*) echo api-db;;
     services/worker/*) echo worker;;
     services/parser/*|tests/parser/*) echo parser;;
@@ -64,6 +65,9 @@ run_suite() {
       ;;
     api)
       PYTHONPATH=services/api:contracts python3 -m tools.governance.run_tests tests/api
+      ;;
+    mcp)
+      PYTHONPATH=services/mcp:services/api:contracts:db python3 -m tools.governance.run_tests tests/mcp
       ;;
     api-db)
       # Real PostgreSQL/pgvector only. Missing database = BLOCKED, never passed.

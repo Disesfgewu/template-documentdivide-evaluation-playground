@@ -3,12 +3,16 @@ import subprocess
 import unittest
 
 PATHS = {
-    ".github/workflows/ci.yml": {"governance", "api", "api-db", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
-    "scripts/check.sh": {"governance", "api", "api-db", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
-    "tools/governance/run_tests.py": {"governance", "api", "api-db", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
+    ".github/workflows/ci.yml": {"governance", "api", "api-db", "mcp", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
+    "scripts/check.sh": {"governance", "api", "api-db", "mcp", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
+    "tools/governance/run_tests.py": {"governance", "api", "api-db", "mcp", "worker", "parser", "web", "contracts", "fixtures", "db", "db-unit", "scoring"},
     "tools/governance/check_repo.py": {"governance"},
-    "services/api/lab_api/main.py": {"api", "api-db"},
-    "tests/api/test_app.py": {"api", "api-db"},
+    "services/api/lab_api/main.py": {"api", "api-db", "mcp"},
+    "tests/api/test_app.py": {"api", "api-db", "mcp"},
+    "services/mcp/lab_mcp/server.py": {"mcp", "api"},
+    "tests/mcp/test_mcp_protocol.py": {"mcp", "api"},
+    "skills/doc-eval-question-gen/SKILL.md": {"mcp", "api", "governance"},
+    ".mcp.json": {"mcp", "api"},
     "tests/api_db/test_readiness_real_db.py": {"api-db"},
     "deploy/compose.dev.yml": {"api-db"},
     "services/worker/cmd/lab-worker/main.go": {"worker"},
