@@ -260,6 +260,156 @@ class CliRunnerApiTests(unittest.TestCase):
                     break
                 time.sleep(0.05)
             self.assertEqual(poll.json()["status"], "cancelled")
+
+        # Surviving descendant ignoring SIGTERM when group leader exits must be SIGKILLed on cancel
+        marker_pid_file = Path("/tmp") / f"lab-cli-descendant-{uuid.uuid4().hex}.pid"
+        try:
+            leader_code = (
+                "import signal, subprocess, sys, time; "
+                "p = subprocess.Popen([sys.executable, '-c', 'import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)']); "
+                f"open({str(marker_pid_file)!r}, 'w').write(str(p.pid)); "
+                "time.sleep(30)"
+            )
+            with (
+                patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+                patch("lab_api.cli_runner.shutil.which", return_value=sys.executable),
+                patch("lab_api.cli_runner._build_run_command", return_value=[sys.executable, "-c", leader_code]),
+            ):
+                r_pg = self.client.post(
+                    "/api/v1/cli-runner/runs",
+                    headers=self.headers,
+                    json={"cli": "codex", "workflow": "question_gen", "logical_id": "bench-pg", "question_count": 2},
+                )
+                self.assertEqual(r_pg.status_code, 202, r_pg.text)
+                pg_id = r_pg.json()["job_id"]
+                for _ in range(40):
+                    if marker_pid_file.exists() and marker_pid_file.read_text().strip():
+                        break
+                    time.sleep(0.02)
+                child_pid = int(marker_pid_file.read_text().strip())
+                r_pg_cancel = self.client.post(f"/api/v1/cli-runner/runs/{pg_id}/cancel", headers=self.headers)
+                self.assertEqual(r_pg_cancel.status_code, 200)
+                for _ in range(60):
+                    poll_pg = self.client.get(f"/api/v1/cli-runner/runs/{pg_id}", headers=self.headers)
+                    if poll_pg.json()["status"] == "cancelled":
+                        break
+                    time.sleep(0.05)
+                # Confirm descendant pid no longer exists
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(child_pid, 0)
+        finally:
+            if marker_pid_file.exists():
+                try:
+                    pid_left = int(marker_pid_file.read_text().strip())
+                    os.kill(pid_left, 9)
+                except Exception:
+                    pass
+                marker_pid_file.unlink(missing_ok=True)
+
+        # Boundary-crossing secret without newlines must stay redacted across fragment splits
+        job_split_sec = str(uuid.uuid4())
+        secret_val = "SECRET_BOUNDARY_TOKEN_987654"
+        cli_runner._RUNS[job_split_sec] = {
+            "job_id": job_split_sec,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-split-sec",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        payload_expr = f"import sys; sys.stdout.write('x' * 990 + {secret_val!r} + 'y' * 2500); sys.stdout.flush()"
+        cli_runner._run_subprocess_worker(
+            job_split_sec,
+            [sys.executable, "-c", payload_expr],
+            cli_runner._build_cli_env("http://127.0.0.1:8000", secret_val, self.project_id),
+            5.0,
+            secret_val,
+        )
+        concatenated = "".join(cli_runner._RUNS[job_split_sec]["output_tail"])
+        self.assertNotIn(secret_val, concatenated)
+        self.assertIn("[REDACTED]", concatenated)
+
+        # Early stdout closure must still wait up to full deadline without premature 5s timeout
+        job_early_eof = str(uuid.uuid4())
+        cli_runner._RUNS[job_early_eof] = {
+            "job_id": job_early_eof,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-eof",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        cli_runner._run_subprocess_worker(
+            job_early_eof,
+            [sys.executable, "-c", "import sys, time; sys.stdout.close(); time.sleep(0.3)"],
+            cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+            6.0,
+            "tok-123456",
+        )
+        self.assertEqual(cli_runner._RUNS[job_early_eof]["status"], "succeeded")
+
+        # Simulated clock advancing past 5s after EOF must succeed within timeout_s=10s
+        class _SlowAfterEofProc:
+            def __init__(self) -> None:
+                self.pid = 999998
+                self.stdout = io.BytesIO(b"")
+                self.wait_calls = 0
+
+            def poll(self) -> int | None:
+                return 0 if self.wait_calls >= 3 else None
+
+            def wait(self, timeout=None) -> int:
+                self.wait_calls += 1
+                if self.wait_calls < 3:
+                    raise cli_runner.subprocess.TimeoutExpired(cmd="fake", timeout=timeout or 0.1)
+                return 0
+
+        job_slow_eof = str(uuid.uuid4())
+        cli_runner._RUNS[job_slow_eof] = {
+            "job_id": job_slow_eof,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "bench-slow-eof",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_monotonic": 0.0,
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        ticks = iter([0.0, 0.1, 6.5, 6.6, 6.7, 6.8])
+        with (
+            patch("lab_api.cli_runner.subprocess.Popen", return_value=_SlowAfterEofProc()),
+            patch("lab_api.cli_runner.time.monotonic", side_effect=lambda: next(ticks, 6.9)),
+        ):
+            cli_runner._run_subprocess_worker(
+                job_slow_eof,
+                ["fake"],
+                cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+                10.0,
+                "tok-123456",
+            )
+        self.assertEqual(cli_runner._RUNS[job_slow_eof]["status"], "succeeded")
         cli_runner._RUNS.clear()
 
     def test_report_endpoint_outputs_json_and_markdown_with_gold_isolation(self) -> None:

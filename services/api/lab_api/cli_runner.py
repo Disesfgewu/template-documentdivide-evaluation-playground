@@ -60,6 +60,7 @@ MAX_TIMEOUT_S = 900
 DEFAULT_API_URL = "http://127.0.0.1:8000"
 VALID_API_URL_RE = re.compile(r"^https?://[A-Za-z0-9._:\[\]-]{1,128}(?:/[A-Za-z0-9._/-]*)?$")
 SECRET_REDACT_RE = re.compile(r"(Bearer\s+|LAB_API_TOKEN=)([^\s\"'`]+)|(lab_act_[A-Za-z0-9_-]+)", re.IGNORECASE)
+SECRET_REDACT_BYTES_RE = re.compile(rb"(Bearer\s+|LAB_API_TOKEN=)([^\s\"'`]+)|(lab_act_[A-Za-z0-9_-]+)", re.IGNORECASE)
 _CLI_ENV_ALLOWLIST = (
     "PATH",
     "HOME",
@@ -385,18 +386,84 @@ def _signal_process_group(proc: subprocess.Popen[Any], sig: int) -> None:
             pass
 
 
+def _pgid_alive(pgid: int) -> bool:
+    if pgid <= 0:
+        return False
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except PermissionError:
+        return True
+    except (ProcessLookupError, OSError):
+        return False
+
+
 def _terminate_and_reap(proc: subprocess.Popen[Any], grace_s: float = 1.0) -> Optional[int]:
-    if proc.poll() is not None:
+    if proc.poll() is not None and not _pgid_alive(proc.pid):
         return proc.returncode
     _signal_process_group(proc, signal.SIGTERM)
-    try:
-        return proc.wait(timeout=grace_s)
-    except subprocess.TimeoutExpired:
+    deadline = time.monotonic() + max(0.05, grace_s)
+    while time.monotonic() < deadline:
+        if proc.poll() is not None and not _pgid_alive(proc.pid):
+            return proc.returncode
+        time.sleep(0.02)
+    if proc.poll() is None or _pgid_alive(proc.pid):
         _signal_process_group(proc, signal.SIGKILL)
-        try:
-            return proc.wait(timeout=2.0)
-        except subprocess.TimeoutExpired:
-            return proc.poll()
+        if proc.poll() is None:
+            try:
+                proc.kill()
+            except (ProcessLookupError, OSError):
+                pass
+            try:
+                proc.wait(timeout=2.0)
+            except subprocess.TimeoutExpired:
+                pass
+        kill_wait = time.monotonic() + 1.0
+        while _pgid_alive(proc.pid) and time.monotonic() < kill_wait:
+            time.sleep(0.02)
+    return proc.poll()
+
+
+def _redact_bytes_window(
+    raw: bytes,
+    secret_token: Optional[str],
+    *,
+    limit_start: Optional[int] = None,
+) -> bytes:
+    """Redact credentials whose match starts before ``limit_start`` without corrupting incomplete trailing matches."""
+    if not raw:
+        return raw
+    spans: list[tuple[int, int, bytes]] = []
+    for m in SECRET_REDACT_BYTES_RE.finditer(raw):
+        if limit_start is not None and m.start() >= limit_start:
+            continue
+        repl = (m.group(1) + b"[REDACTED]") if m.group(1) else b"[REDACTED]"
+        spans.append((m.start(), m.end(), repl))
+    if secret_token and len(secret_token) >= 6:
+        sec_bytes = secret_token.encode("utf-8", errors="ignore")
+        if sec_bytes:
+            start = 0
+            while True:
+                idx = raw.find(sec_bytes, start)
+                if idx == -1 or (limit_start is not None and idx >= limit_start):
+                    break
+                spans.append((idx, idx + len(sec_bytes), b"[REDACTED]"))
+                start = idx + len(sec_bytes)
+    if not spans:
+        return raw
+    spans.sort(key=lambda s: (s[0], -(s[1] - s[0])))
+    out = bytearray()
+    pos = 0
+    for s_start, s_end, repl in spans:
+        if s_start < pos:
+            if s_end > pos:
+                pos = s_end
+            continue
+        out.extend(raw[pos:s_start])
+        out.extend(repl)
+        pos = s_end
+    out.extend(raw[pos:])
+    return bytes(out)
 
 
 def _append_redacted_line(
@@ -515,8 +582,13 @@ def _run_subprocess_worker(
                     del pending[: nl_idx + 1]
                     total_bytes = _append_redacted_line(line_bytes, lines, total_bytes, secret_token)
                 while len(pending) > MAX_PENDING_BYTES:
-                    part = bytes(pending[:MAX_LINE_BYTES])
-                    del pending[:MAX_LINE_BYTES]
+                    redacted_pending = bytearray(_redact_bytes_window(bytes(pending), secret_token, limit_start=MAX_LINE_BYTES))
+                    cut = min(MAX_LINE_BYTES, len(redacted_pending))
+                    while cut > 1 and (redacted_pending[cut - 1] & 0xC0) == 0x80:
+                        cut -= 1
+                    part = bytes(redacted_pending[:cut])
+                    del redacted_pending[:cut]
+                    pending = redacted_pending
                     total_bytes = _append_redacted_line(part, lines, total_bytes, secret_token)
                 with _RUNS_LOCK:
                     if job_id in _RUNS:
@@ -526,13 +598,17 @@ def _run_subprocess_worker(
                 break
 
         if pending:
-            while len(pending) > MAX_LINE_BYTES:
-                part = bytes(pending[:MAX_LINE_BYTES])
-                del pending[:MAX_LINE_BYTES]
+            redacted_tail = bytearray(_redact_bytes_window(bytes(pending), secret_token, limit_start=None))
+            while len(redacted_tail) > MAX_LINE_BYTES:
+                cut = MAX_LINE_BYTES
+                while cut > 1 and (redacted_tail[cut - 1] & 0xC0) == 0x80:
+                    cut -= 1
+                part = bytes(redacted_tail[:cut])
+                del redacted_tail[:cut]
                 total_bytes = _append_redacted_line(part, lines, total_bytes, secret_token)
-            if pending:
-                total_bytes = _append_redacted_line(bytes(pending), lines, total_bytes, secret_token)
-                pending.clear()
+            if redacted_tail:
+                total_bytes = _append_redacted_line(bytes(redacted_tail), lines, total_bytes, secret_token)
+            pending.clear()
 
         if cancelled or _is_cancel_requested(job_id):
             _terminate_and_reap(proc)
@@ -554,18 +630,31 @@ def _run_subprocess_worker(
                     _RUNS[job_id]["finished_at"] = time.monotonic()
             return
 
-        wait_budget = max(0.1, min(5.0, deadline - time.monotonic()))
-        try:
-            rc = proc.wait(timeout=wait_budget)
-        except subprocess.TimeoutExpired:
-            _terminate_and_reap(proc)
-            with _RUNS_LOCK:
-                if job_id in _RUNS:
-                    _RUNS[job_id]["output_tail"] = list(lines)
-                    _RUNS[job_id]["status"] = "cancelled" if _RUNS[job_id].get("cancel_requested") else "failed"
-                    _RUNS[job_id]["summary"] = "cancelled by user" if _RUNS[job_id].get("cancel_requested") else f"CLI run exceeded timeout ({timeout_s}s)"
-                    _RUNS[job_id]["finished_at"] = time.monotonic()
-            return
+        while True:
+            if _is_cancel_requested(job_id):
+                _terminate_and_reap(proc)
+                with _RUNS_LOCK:
+                    if job_id in _RUNS:
+                        _RUNS[job_id]["output_tail"] = list(lines)
+                        _RUNS[job_id]["status"] = "cancelled"
+                        _RUNS[job_id]["summary"] = "cancelled by user"
+                        _RUNS[job_id]["finished_at"] = time.monotonic()
+                return
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                _terminate_and_reap(proc)
+                with _RUNS_LOCK:
+                    if job_id in _RUNS:
+                        _RUNS[job_id]["output_tail"] = list(lines)
+                        _RUNS[job_id]["status"] = "failed"
+                        _RUNS[job_id]["summary"] = f"CLI run exceeded timeout ({timeout_s}s)"
+                        _RUNS[job_id]["finished_at"] = time.monotonic()
+                return
+            try:
+                rc = proc.wait(timeout=min(0.1, remaining))
+                break
+            except subprocess.TimeoutExpired:
+                continue
 
         with _RUNS_LOCK:
             if job_id in _RUNS:
