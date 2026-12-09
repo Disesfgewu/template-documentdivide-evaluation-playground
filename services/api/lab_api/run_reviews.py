@@ -94,8 +94,11 @@ def _summary(conn: psycopg.Connection, run_id: uuid.UUID, latest: dict) -> dict:
 
 def _list(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.UUID, run_id: uuid.UUID) -> dict:
     _authorize_gold(conn, project_id, actor_id, run_id)
-    latest = _latest(conn, run_id)
-    return {"run_id": str(run_id), "items": sorted(latest.values(), key=lambda r: r["question_id"]), "summary": _summary(conn, run_id, latest),
+    with conn.transaction():
+        conn.execute("SELECT set_config('lab.actor_id', %s, true)", (str(actor_id),))
+        latest = _latest(conn, run_id)
+        summary = _summary(conn, run_id, latest)
+    return {"run_id": str(run_id), "items": sorted(latest.values(), key=lambda r: r["question_id"]), "summary": summary,
             "contains_gold": True}
 
 
@@ -113,6 +116,7 @@ def _record(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.UUID
     op_id = uuid.uuid4()
     try:
         with conn.transaction():
+            conn.execute("SELECT set_config('lab.actor_id', %s, true)", (str(actor_id),))
             conn.execute("INSERT INTO operations (id, project_id, kind, actor_id, status, finished_at) VALUES (%s, %s, 'run.score_review', %s, 'succeeded', now())",
                          (op_id, project_id, actor_id))
             for r in batch.reviews:
@@ -124,10 +128,11 @@ def _record(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.UUID
             conn.execute("INSERT INTO audit_events (event_id, project_id, actor_id, action, resource_type, resource_id, reason, outcome, operation_id) "
                          "VALUES (%s, %s, %s, 'run.score_reviewed', 'run', %s, %s, 'succeeded', %s)",
                          (uuid.uuid4(), project_id, actor_id, run_id, f"{len(batch.reviews)} reviewed correctness value(s) ({', '.join(kinds)})", op_id))
+            latest = _latest(conn, run_id)
+            summary = _summary(conn, run_id, latest)
     except psycopg.errors.InsufficientPrivilege:
         raise ApiError(403, "permission_denied", "only a project owner or maintainer may record a reviewed score") from None
-    latest = _latest(conn, run_id)
-    return {"run_id": str(run_id), "recorded": len(batch.reviews), "summary": _summary(conn, run_id, latest),
+    return {"run_id": str(run_id), "recorded": len(batch.reviews), "summary": summary,
             "note": "recorded next to the judge's values; nothing the judge scored was changed"}
 
 

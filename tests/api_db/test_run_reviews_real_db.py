@@ -105,3 +105,46 @@ class RunReviewsRealDbTests(GenerateApiFixtures, FreshDatabase):
         self.assertNotIn("review", results.text.lower())                    # the results the developer side reads do not carry reviewed values
         self.assertEqual(self.client.get(f"/api/v1/runs/{uuid.uuid4()}/reviews?project_id={project}", headers=self.headers(owner)).status_code, 404)
 
+    def test_app_role_rls_isolates_reviews_and_blocks_actor_spoofing(self):
+        from lab_db.repo import grant_app_privileges
+        project, owner, run, keys = self.run_with_judge_scores()
+        self.assertEqual(self.review(owner, project, run, [self.one(keys[0], 100)]).status_code, 201)
+        role = f"lab_app_{uuid.uuid4().hex[:10]}"
+        with self.connect() as c:
+            maintainer = self.add_member(c, project, "maintainer")
+            reviewer = self.add_member(c, project, "reviewer")
+            participant = self.add_member(c, project, "participant")
+            bench_id, qid = c.execute(
+                "SELECT benchmark_id, question_id FROM run_score_reviews WHERE run_id = %s LIMIT 1", (run,)).fetchone()
+            c.execute(f'CREATE ROLE "{role}" NOLOGIN')
+            grant_app_privileges(c, role)
+            c.commit()
+        self.addCleanup(self.drop_role, role)
+
+        def visible(actor_val):
+            with self.connect() as c, c.transaction():
+                c.execute(f'SET LOCAL ROLE "{role}"')
+                if actor_val is not None:
+                    c.execute("SELECT set_config('lab.actor_id', %s, true)", (str(actor_val),))
+                return c.execute("SELECT count(*) FROM run_score_reviews WHERE run_id = %s", (run,)).fetchone()[0]
+
+        self.assertEqual((visible(owner), visible(maintainer), visible(reviewer), visible(participant), visible(None), visible("not-a-uuid")),
+                         (1, 1, 0, 0, 0, 0))
+        # Direct insert must fail without authenticated owner/maintainer lab.actor_id even when NEW.actor_id is spoofed to owner
+        for session_actor, row_actor in ((None, owner), (participant, owner), (reviewer, owner), (participant, participant)):
+            with self.connect() as c:
+                with self.assertRaises(psycopg.errors.InsufficientPrivilege):
+                    with c.transaction():
+                        c.execute(f'SET LOCAL ROLE "{role}"')
+                        if session_actor is not None:
+                            c.execute("SELECT set_config('lab.actor_id', %s, true)", (str(session_actor),))
+                        c.execute(
+                            "INSERT INTO run_score_reviews (id, project_id, run_id, benchmark_id, question_id, metric, value, "
+                            "reviewer_kind, reviewer_label, note, actor_id) VALUES (%s, %s, %s, %s, %s, 'correctness', 50, 'human', 'spoof', NULL, %s)",
+                            (uuid.uuid4(), project, run, bench_id, qid, row_actor))
+
+    def drop_role(self, role):
+        with self.connect(autocommit=True) as c:
+            c.execute(f'DROP OWNED BY "{role}"')
+            c.execute(f'DROP ROLE IF EXISTS "{role}"')
+
