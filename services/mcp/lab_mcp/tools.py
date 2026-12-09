@@ -34,18 +34,40 @@ class ToolCallContext:
 ToolHandler = Callable[[ToolCallContext, dict[str, Any]], Awaitable[dict[str, Any]]]
 
 
+_RO: dict[str, Any] = {
+    "readOnlyHint": True,
+    "destructiveHint": False,
+    "idempotentHint": True,
+    "openWorldHint": False,
+}
+_WRITE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": False,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+_DESTRUCTIVE: dict[str, Any] = {
+    "readOnlyHint": False,
+    "destructiveHint": True,
+    "idempotentHint": False,
+    "openWorldHint": False,
+}
+
+
 @dataclass(frozen=True)
 class ToolSpec:
     name: str
     description: str
     input_schema: dict[str, Any]
     handler: ToolHandler
+    annotations: dict[str, Any] = None  # type: ignore[assignment]
 
     def to_mcp(self) -> dict[str, Any]:
         return {
             "name": self.name,
             "description": self.description,
             "inputSchema": self.input_schema,
+            "annotations": self.annotations if self.annotations is not None else dict(_WRITE),
         }
 
 
@@ -140,6 +162,19 @@ async def _handle_list_skills(ctx: ToolCallContext, args: dict[str, Any]) -> dic
         raise LabApiClientError(400, "bad_request", "category must be a string")
     skills = [s.to_summary() for s in ctx.skills.list_skills(category=cat)]
     return {"skills": skills, "count": len(skills)}
+
+
+async def _handle_get_skill(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    skill_id = _req_str(args, "skill_id", 128)
+    skill = ctx.skills.get_skill(skill_id)
+    if skill is None:
+        raise LabApiClientError(
+            404,
+            "skill_not_found",
+            f"Skill not found: {skill_id}",
+            {"available_skills": [s.id for s in ctx.skills.list_skills()]},
+        )
+    return skill.to_detail()
 
 
 # ---------------------------------------------------------------------------
@@ -653,12 +688,14 @@ def build_tool_registry() -> dict[str, ToolSpec]:
             description="Check LAB API readiness, database connectivity, and generation worker status.",
             input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=_handle_health_status,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_get_workspace",
             description="List documents, parse jobs, benchmarks, active question counts, and developer uploads in the project.",
             input_schema={"type": "object", "additionalProperties": False, "properties": {"project_id": _proj_prop()}},
             handler=_handle_get_workspace,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_get_job",
@@ -670,6 +707,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": {"job_id": {"type": "string", "description": "Job UUID"}},
             },
             handler=_handle_get_job,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_cancel_job",
@@ -681,6 +719,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": {"job_id": {"type": "string", "description": "Job UUID"}},
             },
             handler=_handle_cancel_job,
+            annotations=_DESTRUCTIVE,
         ),
         ToolSpec(
             name="lab_list_skills",
@@ -693,6 +732,21 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_list_skills,
+            annotations=_RO,
+        ),
+        ToolSpec(
+            name="lab_get_skill",
+            description="Read the full workflow guide, steps, and guardrails of a Skill package (e.g. doc-eval-question-gen or doc-eval-answer-score).",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["skill_id"],
+                "properties": {
+                    "skill_id": {"type": "string", "description": "Skill identifier (e.g. 'doc-eval-question-gen', 'doc-eval-answer-score', 'doc-eval-workspace')"},
+                },
+            },
+            handler=_handle_get_skill,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_upload_document",
@@ -709,6 +763,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_upload_document,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_parse_document",
@@ -726,6 +781,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_parse_document,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_create_benchmark",
@@ -741,6 +797,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_create_benchmark,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_plan_benchmark",
@@ -755,6 +812,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_plan_benchmark,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_estimate_run",
@@ -772,6 +830,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_estimate_run,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_generate_questions",
@@ -789,6 +848,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_generate_questions,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_get_generation_progress",
@@ -800,6 +860,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": _bench_props(),
             },
             handler=_handle_get_generation_progress,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_validate_questions",
@@ -816,6 +877,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_validate_questions,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_review_questions",
@@ -827,6 +889,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": _bench_props(),
             },
             handler=_handle_review_questions,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_exclude_question",
@@ -843,6 +906,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_exclude_question,
+            annotations=_DESTRUCTIVE,
         ),
         ToolSpec(
             name="lab_freeze_benchmark",
@@ -857,6 +921,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_freeze_benchmark,
+            annotations=_DESTRUCTIVE,
         ),
         ToolSpec(
             name="lab_export_questions",
@@ -871,12 +936,14 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_export_questions,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_get_submission_format",
             description="Fetch the lab-submission-1 JSONL format specification, example lines, and JSON schema.",
             input_schema={"type": "object", "additionalProperties": False, "properties": {}},
             handler=_handle_get_submission_format,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_submit_answers",
@@ -920,6 +987,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_submit_answers,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_list_submissions",
@@ -931,6 +999,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": _bench_props(),
             },
             handler=_handle_list_submissions,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_run_baseline",
@@ -942,6 +1011,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 "properties": _bench_props(),
             },
             handler=_handle_run_baseline,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_run_answering_method",
@@ -958,6 +1028,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_run_answering_method,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_start_judge_run",
@@ -976,6 +1047,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_start_judge_run,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_get_run_results",
@@ -994,6 +1066,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_get_run_results,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_get_submission_details",
@@ -1008,6 +1081,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_get_submission_details,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_compare_runs",
@@ -1021,6 +1095,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_compare_runs,
+            annotations=_RO,
         ),
         ToolSpec(
             name="lab_submit_run_reviews",
@@ -1051,6 +1126,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_submit_run_reviews,
+            annotations=_WRITE,
         ),
         ToolSpec(
             name="lab_get_run_reviews",
@@ -1065,6 +1141,7 @@ def build_tool_registry() -> dict[str, ToolSpec]:
                 },
             },
             handler=_handle_get_run_reviews,
+            annotations=_RO,
         ),
     ]
     return {s.name: s for s in specs}

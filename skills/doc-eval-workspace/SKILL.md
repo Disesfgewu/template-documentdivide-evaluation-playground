@@ -7,6 +7,7 @@ mcp_tools:
   - lab_health_status
   - lab_get_workspace
   - lab_list_skills
+  - lab_get_skill
   - lab_list_submissions
   - lab_get_job
   - lab_cancel_job

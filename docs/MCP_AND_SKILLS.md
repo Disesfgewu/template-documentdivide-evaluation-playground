@@ -2,8 +2,8 @@
 
 This repository exposes its PDF QA generation, submission parsing, quote verification, semantic judging, and score review pipelines through a **Skills over MCP** architecture:
 
-- **MCP Server (`services/mcp/lab_mcp`)**: Implements the MCP `2025-03-26` JSON-RPC 2.0 specification over both **stdio** (`scripts/mcp-server.sh` / `python3 -m lab_mcp`) and **HTTP** (`POST /api/v1/mcp` on the LAB API, or standalone `python3 -m lab_mcp --transport http`).
-- **Portable Skills (`skills/*/SKILL.md`)**: Declarative workflow skills exposed via MCP `resources/list`, `resources/read` (`lab://skills`, `lab://skills/{skill_id}`), `prompts/list`, `prompts/get`, and the `lab_list_skills` tool:
+- **MCP Server (`services/mcp/lab_mcp`)**: Implements the MCP `2025-03-26` JSON-RPC 2.0 specification over both **stdio** (`scripts/mcp-server.sh` / `python3 -m lab_mcp`) and **HTTP** (`POST /api/v1/mcp` on the LAB API, or standalone `python3 -m lab_mcp --transport http`). All 29 tools carry standard MCP `annotations` (`readOnlyHint`, `destructiveHint`, `idempotentHint`, `openWorldHint`).
+- **Portable Skills (`skills/*/SKILL.md`)**: Declarative workflow skills exposed via MCP `resources/list`, `resources/read` (`lab://skills`, `lab://skills/{skill_id}`), `prompts/list`, `prompts/get`, and the `lab_list_skills` / `lab_get_skill` tools:
   - [`doc-eval-question-gen`](../skills/doc-eval-question-gen/SKILL.md): PDF upload/parse, benchmark planning, cost estimation, question generation, automated validation, owner exclusion, freeze, and participant-safe export.
   - [`doc-eval-answer-score`](../skills/doc-eval-answer-score/SKILL.md): Questions-only export, `lab-submission-1` answer submission & line-by-line parsing, quote verification, rule scoring, semantic judge (`judge_errors_only` supported), run comparison, and append-only score reviews.
   - [`doc-eval-workspace`](../skills/doc-eval-workspace/SKILL.md): API/worker readiness checks, workspace resume, and job inspection/cancellation.
@@ -30,15 +30,17 @@ claude
 
 ### 2. Codex CLI
 
-Register the stdio MCP server with Codex:
+Register the stdio MCP server with Codex (use underscore `document_eval_playground` so resource/tool router names match consistently across clients):
 
 ```bash
-codex mcp add document-eval-playground \
+codex mcp add document_eval_playground \
   --env LAB_API_URL=http://127.0.0.1:8000 \
   --env LAB_API_TOKEN="$LAB_API_TOKEN" \
   --env LAB_PROJECT_ID="$LAB_PROJECT_ID" \
   -- /path/to/repo/scripts/mcp-server.sh
 ```
+
+> Read-only tools (`lab_list_skills`, `lab_get_skill`, `lab_health_status`, `lab_get_workspace`, etc.) mark `readOnlyHint: true` in MCP `annotations`, allowing Codex CLI (`approval=never`) to execute them without extra approval overrides. Mutating/destructive tools can be granted `approval_mode="approve"` per tool when running non-interactive workflows.
 
 Or connect Codex to the HTTP endpoint (`http://127.0.0.1:8000/api/v1/mcp`) with your Bearer token.
 
