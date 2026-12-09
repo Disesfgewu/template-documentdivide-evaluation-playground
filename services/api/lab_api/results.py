@@ -26,6 +26,7 @@ from fastapi.responses import JSONResponse
 
 # .documents puts db/ and contracts/ on sys.path, so it is imported before lab_db.
 from .documents import ApiError, _run_blocking, get_authenticated_actor, get_db
+from .judge_redo import REDO_CODES
 from .runs import GOLD_READERS
 from lab_db.repo import NotFound, PermissionDenied, authorize  # noqa: E402
 from .app_log import app_traced, log_op
@@ -284,11 +285,15 @@ FROM target_eval te
         "SELECT count(*) FILTER (WHERE judge_model IS NOT NULL), count(*) FILTER (WHERE 'contradicted_fact' = ANY(reason_codes)), "
         "count(*) FILTER (WHERE 'judge_overruled_by_number_check' = ANY(reason_codes)), "
         "count(*) FILTER (WHERE 'judge_span_not_in_answer' = ANY(reason_codes)), "
-        "min(judge_model), min(judge_prompt_revision), min(judge_limitation) FROM question_scores "
-        "WHERE evaluation_id = %s AND metric_name = 'correctness'", (judged_eval,)).fetchone() if judged_eval else None
+        "min(judge_model), min(judge_prompt_revision), min(judge_limitation), "
+        "count(*) FILTER (WHERE status = 'error' AND reason_codes[1] = ANY(%s)) FROM question_scores "
+        "WHERE evaluation_id = %s AND metric_name = 'correctness'", (list(REDO_CODES), judged_eval)).fetchone() if judged_eval else None
+    rejudge_eligible = int(judge_row[7]) if judge_row and len(judge_row) > 7 else 0
     judge_summary = ({"judged_questions": int(judge_row[0]), "questions_with_a_contradicted_fact": int(judge_row[1]),
                       "questions_overruled_by_number_check": int(judge_row[2]), "questions_with_a_span_not_in_the_answer": int(judge_row[3]),
-                      "model": judge_row[4], "prompt_revision": judge_row[5], "limitation": judge_row[6]} if judge_row and judge_row[0] else None)
+                      "rejudge_eligible_errors": rejudge_eligible,
+                      "model": judge_row[4], "prompt_revision": judge_row[5], "limitation": judge_row[6]}
+                     if judge_row and (judge_row[0] or rejudge_eligible) else None)
     # An uploaded developer file: how its quoted sources fared against the system parse. Not-found quotes are excluded from the judge and a
     # not-found quote still carries a whole-page region, so the retrieval scores of those sources are page-only credit.
     sc = conn.execute("SELECT count(*), count(*) FILTER (WHERE m.text_found), count(*) FILTER (WHERE m.match_quality = 'not_found'), "
