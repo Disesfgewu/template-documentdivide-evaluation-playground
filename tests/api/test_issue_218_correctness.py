@@ -97,6 +97,27 @@ class Issue218NumberAndScopeTests(unittest.TestCase):
             span_check("Trips above 80°C", "Trips above 90°C", "When does it trip above 80°C?"),
             ("missing", "number_absent"),
         )
+        # Codex P1 regression: substituting a question-given number while matching another required number must still fail
+        self.assertEqual(
+            span_check(
+                "Above 80°C, the safety relay trips after 5 seconds.",
+                "Above 90°C, the safety relay trips after 5 seconds.",
+                "When temperature exceeds 80°C, what happens?",
+            ),
+            ("missing", "number_absent"),
+        )
+        out = _derive(
+            ["Above 80°C, the safety relay trips after 5 seconds."],
+            "Above 90°C, the safety relay trips after 5 seconds.",
+            [("f1", "stated", "Above 90°C, the safety relay trips after 5 seconds.")],
+            question="When temperature exceeds 80°C, what happens?",
+        )
+        self.assertEqual(out["correctness"].raw_value, 0.0)
+        self.assertIn("judge_overruled_by_number_check", out["correctness"].reason_codes)
+        self.assertEqual(
+            span_check("Text on page 1 takes 5 ms", "Text on page 7 takes 5 ms", "What happens in test 1?"),
+            ("missing", "number_absent"),
+        )
         self.assertEqual(
             span_check("Text on page 1", "Text on page 7", "Which statement says Text on pg (variant 1)?"),
             ("missing", "number_absent"),

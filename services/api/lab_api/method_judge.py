@@ -400,10 +400,16 @@ def span_check(fact: str, span: str, question: str = "", answer: str = "") -> tu
     answer_numbers = {t for t, _ in _tokens(answer) if _is_number(t)}
     # a number the QUESTION itself names ("... published in 2015 ...?") is part of the reply even when the copied piece leaves it out
     question_numbers = {t for t, _ in _tokens(question) if _is_number(t)}
-    # ... wipe question_numbers only when the span brings another number AND none of the fact's required numbers was stated
     fact_num_set = {t for _, t in numbers}
-    extra_span_nums = {t for t in span_words if _is_number(t)} - fact_num_set - question_numbers
-    if extra_span_nums and not (fact_num_set & (span_words | answer_numbers)):
+    extra_unlabelled_nums = {
+        t
+        for j, (t, _) in enumerate(sp)
+        if _is_number(t)
+        and t not in fact_num_set
+        and t not in question_numbers
+        and not _is_label_number(sp, j, "")
+    }
+    if extra_unlabelled_nums:
         question_numbers = set()
     if any(t not in span_words and t not in answer_numbers and t not in question_numbers for _, t in numbers):
         return "missing", "number_absent"
