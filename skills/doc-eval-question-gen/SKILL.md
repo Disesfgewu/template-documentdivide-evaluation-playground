@@ -27,7 +27,7 @@ steps:
   - Inspect existing documents and benchmarks via lab_get_workspace.
   - Upload a text-based PDF via lab_upload_document and queue parsing via lab_parse_document, polling lab_get_job until succeeded.
   - Create a benchmark revision via lab_create_benchmark and pin the parse job via lab_plan_benchmark.
-  - Estimate generation cost with lab_estimate_run(phase="generate"), then start lab_generate_questions and poll lab_get_generation_progress.
+  - Estimate generation cost with lab_estimate_run(phase="generate"), then start lab_generate_questions and poll lab_get_generation_progress until job.status is succeeded or failed.
   - Estimate validation cost with lab_estimate_run(phase="validate"), run lab_validate_questions, and review verdicts with lab_review_questions.
   - Optionally exclude failing questions with lab_exclude_question, then freeze with lab_freeze_benchmark(compliance="partial").
   - Export participant-safe questions with lab_export_questions(format="json"|"jsonl").
@@ -54,7 +54,7 @@ Use this Skill when Claude Code, Codex, AGY, or the React Web Frontend needs to 
 4. **Estimate & Generate Questions**:
    - Call `lab_estimate_run(logical_id=..., phase="generate", question_count=...)`.
    - Call `lab_generate_questions(logical_id=..., model=..., question_count=...)`.
-   - Poll `lab_get_generation_progress(logical_id=...)` until the generation job finishes (`status == "succeeded"` or `"failed"`).
+   - Poll `lab_get_generation_progress(logical_id=...)` until `job.status == "succeeded"` or `"failed"` (note: the job state is nested under `job.status`, and the benchmark state is `benchmark_status`).
    - You can call `lab_generate_questions` again on a `validating` benchmark to top up to a higher `question_count`.
 5. **Validate, Review & Exclude**:
    - Call `lab_estimate_run(logical_id=..., phase="validate")`, then `lab_validate_questions(logical_id=...)`.

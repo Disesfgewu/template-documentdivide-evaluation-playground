@@ -81,12 +81,43 @@ class McpHttpEndpointTests(unittest.TestCase):
         self.assertFalse(health_res.json()["result"]["isError"])
         self.assertEqual(health_res.json()["result"]["structuredContent"]["status"], "ready")
 
-    def test_protected_tool_enforces_bearer_auth(self) -> None:
-        res = self._rpc("tools/call", {"name": "lab_get_workspace", "arguments": {}}, auth=False, project=True)
-        self.assertEqual(res.status_code, 200)
-        err = res.json()["result"]["structuredContent"]["error"]
-        self.assertTrue(res.json()["result"]["isError"])
-        self.assertEqual(err["status_code"], 401)
+    def test_protected_tool_enforces_bearer_auth_even_with_server_env_token(self) -> None:
+        with patch.dict(os.environ, {"LAB_API_TOKEN": self.token, "LAB_PROJECT_ID": str(self.project_id)}):
+            res = self._rpc("tools/call", {"name": "lab_get_workspace", "arguments": {}}, auth=False, project=True)
+            self.assertEqual(res.status_code, 200)
+            err = res.json()["result"]["structuredContent"]["error"]
+            self.assertTrue(res.json()["result"]["isError"])
+            self.assertEqual(err["status_code"], 401)
+
+    def test_origin_validation_batches_and_get_405(self) -> None:
+        evil = self.client.post(
+            "/api/v1/mcp",
+            headers={"Origin": "https://evil.example"},
+            json={"jsonrpc": "2.0", "id": 1, "method": "ping"},
+        )
+        self.assertEqual(evil.status_code, 403)
+
+        local = self.client.post(
+            "/api/v1/mcp",
+            headers={"Origin": "http://localhost:5173"},
+            json=[
+                {"jsonrpc": "2.0", "id": 1, "method": "ping"},
+                {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            ],
+        )
+        self.assertEqual(local.status_code, 200)
+        self.assertEqual(len(local.json()), 1)
+        self.assertEqual(local.json()[0]["id"], 1)
+
+        notif_batch = self.client.post(
+            "/api/v1/mcp",
+            json=[{"jsonrpc": "2.0", "method": "notifications/initialized"}],
+        )
+        self.assertEqual(notif_batch.status_code, 202)
+
+        get_res = self.client.get("/api/v1/mcp")
+        self.assertEqual(get_res.status_code, 405)
+        self.assertEqual(get_res.headers.get("allow"), "POST")
 
     def test_question_generation_and_answer_scoring_tools_forward_auth_and_payloads(self) -> None:
         # 1) Question generation tool via ASGITransport
@@ -143,7 +174,12 @@ class McpHttpEndpointTests(unittest.TestCase):
             self.assertTrue(mock_judge.call_args.args[4].judge_errors_only)
 
     def test_token_never_leaks_on_downstream_error(self) -> None:
-        with patch("lab_api.workspace._workspace", side_effect=ApiError(403, "permission_denied", f"denied for {self.token}")):
+        with patch(
+            "lab_api.workspace._workspace",
+            side_effect=ApiError(403, "permission_denied", f"denied for {self.token}", details={"nested": [self.token]}),
+        ):
             res = self._rpc("tools/call", {"name": "lab_get_workspace", "arguments": {}})
             self.assertNotIn(self.token, res.text)
             self.assertIn("[REDACTED]", res.text)
+            err = res.json()["result"]["structuredContent"]["error"]
+            self.assertEqual(err["details"]["nested"][0], "[REDACTED]")

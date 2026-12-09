@@ -3,18 +3,20 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 for _sub in (_REPO_ROOT, _REPO_ROOT / "services" / "mcp"):
     if _sub.exists() and str(_sub) not in sys.path:
         sys.path.insert(0, str(_sub))
 
-from lab_mcp.client import LabApiClient, LabApiClientError, redact_secrets
-from lab_mcp.protocol import MCP_PROTOCOL_VERSION, McpServer
+from lab_mcp.client import LabApiClient, LabApiClientError, redact_secrets, redact_value
+from lab_mcp.protocol import MCP_PROTOCOL_VERSION, McpServer, is_allowed_origin
 from lab_mcp.server import run_stdio_stream
 from lab_mcp.skills_registry import SkillRegistry, parse_frontmatter
 from lab_mcp.tools import _serialize_answers_to_jsonl
@@ -32,6 +34,7 @@ class SkillsRegistryTests(unittest.TestCase):
         assert qgen is not None
         self.assertEqual(qgen.category, "generation")
         self.assertIn("lab_generate_questions", qgen.mcp_tools)
+        self.assertIn("job.status", qgen.raw_markdown)
         self.assertGreater(len(qgen.guardrails), 0)
         self.assertGreater(len(qgen.steps), 0)
 
@@ -144,3 +147,37 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         assert res is not None
         self.assertTrue(res["result"]["isError"])
         self.assertEqual(res["result"]["structuredContent"]["error"]["code"], "bad_request")
+
+    async def test_jsonrpc_batches_origin_policy_env_token_isolation_and_nested_redaction(self) -> None:
+        server = McpServer(client=LabApiClient(base_url="http://127.0.0.1:8000"))
+
+        empty_res = await server.handle_request([])
+        self.assertEqual(empty_res["error"]["code"], -32600)
+
+        notif_only = await server.handle_request([{"jsonrpc": "2.0", "method": "notifications/initialized"}])
+        self.assertIsNone(notif_only)
+
+        mixed_res = await server.handle_request([
+            {"jsonrpc": "2.0", "id": 10, "method": "ping"},
+            {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lab_list_skills", "arguments": {}}},
+        ])
+        self.assertIsInstance(mixed_res, list)
+        assert isinstance(mixed_res, list)
+        self.assertEqual([r["id"] for r in mixed_res], [10, 11])
+        self.assertEqual(mixed_res[1]["result"]["structuredContent"]["count"], 3)
+
+        self.assertTrue(is_allowed_origin(None, "api.example.com"))
+        self.assertTrue(is_allowed_origin("http://localhost:5173", "127.0.0.1:8000"))
+        self.assertTrue(is_allowed_origin("https://app.example.com", "app.example.com"))
+        self.assertFalse(is_allowed_origin("https://evil.example", "127.0.0.1:8000"))
+        self.assertFalse(is_allowed_origin("null", "127.0.0.1:8000"))
+
+        with patch.dict(os.environ, {"LAB_API_TOKEN": "lab_act_server_secret", "LAB_PROJECT_ID": "00000000-0000-0000-0000-000000000001"}):
+            http_client = LabApiClient(allow_env_token=False)
+            self.assertIsNone(http_client.default_token)
+            self.assertIsNone(http_client.default_project_id)
+
+        secret = "lab_act_11111111-1111-1111-1111-111111111111_" + "e" * 64
+        redacted = redact_value({"nested": [{"hint": f"Bearer {secret}"}], "code": secret}, secret)
+        self.assertNotIn(secret, json.dumps(redacted))

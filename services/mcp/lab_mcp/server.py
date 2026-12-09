@@ -9,7 +9,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Optional, TextIO
 
 from .client import LabApiClient
-from .protocol import McpServer
+from .protocol import McpServer, is_allowed_origin
 from .skills_registry import SkillRegistry
 
 MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
@@ -55,25 +55,42 @@ def run_http_server(server: McpServer, host: str, port: int) -> int:
         def log_message(self, format: str, *args: object) -> None:  # noqa: A002
             sys.stderr.write("[lab-mcp] " + (format % args) + "\n")
 
-        def _send_json(self, status: int, body: Optional[dict]) -> None:
+        def _send_json(self, status: int, body: Optional[dict | list], extra_headers: Optional[dict[str, str]] = None) -> None:
             if body is None:
                 self.send_response(status)
+                for k, v in (extra_headers or {}).items():
+                    self.send_header(k, v)
                 self.end_headers()
                 return
             encoded = json.dumps(body, ensure_ascii=False).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(encoded)))
+            for k, v in (extra_headers or {}).items():
+                self.send_header(k, v)
             self.end_headers()
             self.wfile.write(encoded)
 
+        def _check_origin(self) -> bool:
+            if is_allowed_origin(self.headers.get("Origin"), self.headers.get("Host")):
+                return True
+            self._send_json(403, {"jsonrpc": "2.0", "id": None, "error": {"code": -32000, "message": "Forbidden Origin"}})
+            return False
+
         def do_GET(self) -> None:  # noqa: N802
-            if self.path.rstrip("/") == "/healthz":
+            if not self._check_origin():
+                return
+            path = self.path.split("?", 1)[0].rstrip("/")
+            if path == "/healthz":
                 self._send_json(200, {"status": "ok"})
+            elif path in ("/mcp", "/api/v1/mcp"):
+                self._send_json(405, {"error": "method_not_allowed", "message": "SSE stream not supported; use POST"}, extra_headers={"Allow": "POST"})
             else:
                 self._send_json(404, {"error": "not_found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_origin():
+                return
             if self.path.split("?", 1)[0].rstrip("/") not in ("/mcp", "/api/v1/mcp"):
                 self._send_json(404, {"error": "not_found"})
                 return
@@ -122,8 +139,12 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[list[str]] = None) -> int:
     args = build_arg_parser().parse_args(argv)
-    allow_local = args.transport == "stdio"
-    client = LabApiClient(base_url=args.api_url, allow_local_files=allow_local)
+    is_stdio = args.transport == "stdio"
+    client = LabApiClient(
+        base_url=args.api_url,
+        allow_local_files=is_stdio,
+        allow_env_token=is_stdio,
+    )
     skills = SkillRegistry(skills_dir=args.skills_dir)
     server = McpServer(client=client, skills=skills)
     if args.transport == "stdio":

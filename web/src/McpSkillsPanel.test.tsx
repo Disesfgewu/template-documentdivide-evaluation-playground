@@ -32,23 +32,29 @@ const SKILLS = [
 ];
 
 function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
-  const rpcCalls: { method: string; params?: Record<string, unknown>; auth: string | null }[] = [];
+  const rpcCalls: { method: string; params?: Record<string, unknown>; auth: string | null; accept: string | null }[] = [];
   let submitCount = 0;
 
   const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
     const req = JSON.parse(String(init?.body ?? "{}")) as {
-      id: number;
+      id?: number;
       method: string;
       params?: Record<string, unknown>;
     };
-    const auth = new Headers(init?.headers).get("Authorization");
-    rpcCalls.push({ method: req.method, params: req.params, auth });
+    const hdrs = new Headers(init?.headers);
+    const auth = hdrs.get("Authorization");
+    const accept = hdrs.get("Accept");
+    rpcCalls.push({ method: req.method, params: req.params, auth, accept });
 
     const ok = (result: unknown) =>
       new Response(JSON.stringify({ jsonrpc: "2.0", id: req.id, result }), {
         status: 200,
         headers: { "Content-Type": "application/json" },
       });
+
+    if (req.method === "notifications/initialized") {
+      return new Response(null, { status: 202 });
+    }
 
     if (req.method === "initialize") {
       return ok({
@@ -61,6 +67,7 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
       return ok({
         tools: [
           { name: "lab_get_workspace", description: "Workspace", inputSchema: {} },
+          { name: "lab_health_status", description: "Health", inputSchema: {} },
           { name: "lab_generate_questions", description: "Generate", inputSchema: {} },
           { name: "lab_submit_answers", description: "Submit", inputSchema: {} },
           { name: "lab_get_run_results", description: "Results", inputSchema: {} },
@@ -125,7 +132,18 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
         return ok({ isError: false, structuredContent: { run_id: RUN1, job_id: "job-judge-1", status: "queued" } });
       }
       if (name === "lab_get_workspace") {
+        if (opts.rejectFirstSubmit === false) {
+          return ok({ isError: false, structuredContent: { documents: [], benchmarks: [] } });
+        }
         return ok({ isError: false, structuredContent: { documents: [], benchmarks: [] } });
+      }
+      if (name === "lab_health_status") {
+        return ok({
+          isError: true,
+          structuredContent: {
+            error: { status_code: 403, code: "denied", message: "bad tok lab_act_secret_tok", details: { nested: ["lab_act_secret_tok"] } },
+          },
+        });
       }
     }
     return ok({ isError: false, structuredContent: {} });
@@ -135,12 +153,15 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
 }
 
 describe("McpSkillsPanel", () => {
-  it("connects via MCP initialize, loads skills, and switches Claude Code / Codex / AGY config snippets", async () => {
-    const { fetchFn } = mockMcpBackend();
+  it("connects via MCP initialize, sends notifications/initialized and Accept header, loads skills, and switches Claude Code / Codex / AGY config snippets", async () => {
+    const { fetchFn, rpcCalls } = mockMcpBackend();
     render(<McpSkillsPanel fetchFn={fetchFn} devToken="lab_act_secret_tok" devProjectId={P} />);
 
     await waitFor(() => expect(screen.getByTestId("mcp-status-ok").textContent).toContain("MCP 2025-03-26"));
-    expect(screen.getByTestId("mcp-status-ok").textContent).toContain("4 個 Tools");
+    expect(rpcCalls[0].method).toBe("initialize");
+    expect(rpcCalls[0].accept).toBe("application/json, text/event-stream");
+    expect(rpcCalls[1].method).toBe("notifications/initialized");
+    expect(screen.getByTestId("mcp-status-ok").textContent).toContain("5 個 Tools");
     expect(screen.getByTestId("mcp-status-ok").textContent).toContain("2 個 Skills");
     expect(screen.getByTestId("skill-card-doc-eval-question-gen")).toBeTruthy();
     expect(screen.getByTestId("skill-card-doc-eval-answer-score")).toBeTruthy();
@@ -148,6 +169,13 @@ describe("McpSkillsPanel", () => {
     // Config snippets never embed the live token
     expect(screen.getByTestId("mcp-client-snippet").textContent).toContain("./scripts/mcp-server.sh");
     expect(screen.getByTestId("mcp-client-snippet").textContent).not.toContain("lab_act_secret_tok");
+
+    // Explorer redacts nested secrets in error details
+    fireEvent.change(screen.getByLabelText("Tool："), { target: { value: "lab_health_status" } });
+    fireEvent.click(screen.getByRole("button", { name: "執行 MCP Tool" }));
+    await waitFor(() => expect(screen.getByTestId("mcp-explorer-output")).toBeTruthy());
+    expect(screen.getByTestId("mcp-explorer-output").textContent).not.toContain("lab_act_secret_tok");
+    expect(screen.getByTestId("mcp-explorer-output").textContent).toContain("[REDACTED]");
 
     fireEvent.click(screen.getByRole("button", { name: "Codex CLI" }));
     expect(screen.getByTestId("mcp-client-snippet").textContent).toContain("codex mcp add document-eval-playground");

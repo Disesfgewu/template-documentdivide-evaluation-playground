@@ -56,10 +56,28 @@ export type McpRequestOptions = {
 
 let rpcCounter = 1;
 
+function sanitizeErrorValue(value: unknown, token?: string): unknown {
+  if (typeof value === "string") {
+    return sanitizeErrorMessage(value, token);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeErrorValue(item, token));
+  }
+  if (isRecord(value)) {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value)) {
+      out[sanitizeErrorMessage(k, token)] = sanitizeErrorValue(v, token);
+    }
+    return out;
+  }
+  return value;
+}
+
 async function mcpRpc<T>(
   method: string,
   params: Record<string, unknown> | undefined,
   opts: McpRequestOptions = {},
+  isNotification = false,
 ): Promise<ApiResult<T>> {
   const token = (opts.token ?? "").trim();
   const projectId = (opts.projectId ?? "").trim();
@@ -83,7 +101,10 @@ async function mcpRpc<T>(
     }, timeoutMs);
   }
 
-  const headers: Record<string, string> = { "Content-Type": "application/json" };
+  const headers: Record<string, string> = {
+    "Content-Type": "application/json",
+    Accept: "application/json, text/event-stream",
+  };
   if (token) {
     headers.Authorization = `Bearer ${token}`;
   }
@@ -99,7 +120,7 @@ async function mcpRpc<T>(
         headers,
         body: JSON.stringify({
           jsonrpc: "2.0",
-          id: rpcCounter++,
+          ...(isNotification ? {} : { id: rpcCounter++ }),
           method,
           ...(params !== undefined ? { params } : {}),
         }),
@@ -139,6 +160,10 @@ async function mcpRpc<T>(
       };
     }
 
+    if (isNotification && (res.status === 202 || body === null)) {
+      return { ok: true, status: res.status, data: {} as T };
+    }
+
     if (isRecord(body) && isRecord(body.error)) {
       const msg = typeof body.error.message === "string" ? body.error.message : "MCP JSON-RPC 錯誤";
       return {
@@ -147,7 +172,7 @@ async function mcpRpc<T>(
         error: {
           message: sanitizeErrorMessage(msg, token),
           code: String(body.error.code ?? "rpc_error"),
-          details: body.error.data,
+          details: sanitizeErrorValue(body.error.data, token),
         },
       };
     }
@@ -173,6 +198,10 @@ export async function mcpInitialize(opts: McpRequestOptions = {}): Promise<ApiRe
     },
     opts,
   );
+}
+
+export async function mcpNotifyInitialized(opts: McpRequestOptions = {}): Promise<ApiResult<Record<string, unknown>>> {
+  return mcpRpc<Record<string, unknown>>("notifications/initialized", {}, opts, true);
 }
 
 export async function mcpListTools(opts: McpRequestOptions = {}): Promise<ApiResult<{ tools: McpToolSpec[] }>> {
@@ -228,9 +257,9 @@ export async function mcpCallTool<T = Record<string, unknown>>(
         : `MCP tool ${name} failed`;
     const detail: ApiErrorDetail = {
       message: sanitizeErrorMessage(message, opts.token),
-      code: errRec && typeof errRec.code === "string" ? errRec.code : "tool_error",
+      code: errRec && typeof errRec.code === "string" ? sanitizeErrorMessage(errRec.code, opts.token) : "tool_error",
       status: errRec && typeof errRec.status_code === "number" ? errRec.status_code : undefined,
-      details: errRec ? errRec.details : structured,
+      details: sanitizeErrorValue(errRec ? errRec.details : structured, opts.token),
     };
     return { ok: false, status: detail.status, error: detail };
   }

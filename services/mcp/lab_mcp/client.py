@@ -25,6 +25,19 @@ def redact_secrets(text: str, token: Optional[str] = None) -> str:
     return cleaned
 
 
+def redact_value(value: Any, token: Optional[str] = None) -> Any:
+    """Recursively scrub bearer tokens from nested dicts, lists, and strings."""
+    if isinstance(value, str):
+        return redact_secrets(value, token)
+    if isinstance(value, list):
+        return [redact_value(item, token) for item in value]
+    if isinstance(value, tuple):
+        return [redact_value(item, token) for item in value]
+    if isinstance(value, dict):
+        return {redact_value(k, token): redact_value(v, token) for k, v in value.items()}
+    return value
+
+
 class LabApiClientError(Exception):
     """Sanitized error from calling the LAB API."""
 
@@ -64,14 +77,17 @@ class LabApiClient:
         transport: Optional[httpx.AsyncBaseTransport] = None,
         timeout: float = DEFAULT_TIMEOUT_S,
         allow_local_files: bool = False,
+        allow_env_token: bool = True,
     ) -> None:
         resolved_url = (base_url or os.environ.get("LAB_API_URL") or "http://127.0.0.1:8000").rstrip("/")
         self.base_url = resolved_url
-        self.default_token = (token if token is not None else os.environ.get("LAB_API_TOKEN", "")).strip() or None
+        self.allow_env_token = allow_env_token
+        env_token = os.environ.get("LAB_API_TOKEN", "") if allow_env_token else ""
+        self.default_token = (token if token is not None else env_token).strip() or None
         raw_proj = (
             default_project_id
             if default_project_id is not None
-            else os.environ.get("LAB_PROJECT_ID", "")
+            else (os.environ.get("LAB_PROJECT_ID", "") if allow_env_token else "")
         ).strip()
         self.default_project_id = raw_proj or None
         self.transport = transport
@@ -169,9 +185,9 @@ class LabApiClient:
                 message = parsed.strip()[:400]
             raise LabApiClientError(
                 resp.status_code,
-                code,
+                redact_secrets(code, effective_token),
                 redact_secrets(message, effective_token),
-                details=details,
+                details=redact_value(details, effective_token),
             )
 
         return resp.status_code, parsed

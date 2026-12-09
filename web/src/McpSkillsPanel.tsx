@@ -3,6 +3,7 @@ import {
   mcpCallTool,
   mcpInitialize,
   mcpListTools,
+  mcpNotifyInitialized,
   mcpReadResource,
   type McpInitializeResult,
   type McpSkillSummary,
@@ -151,6 +152,7 @@ export function McpSkillsPanel({
       return;
     }
     setInitInfo(initRes.data);
+    await mcpNotifyInitialized(opts);
 
     const [toolsRes, skillsRes] = await Promise.all([
       mcpListTools(opts),

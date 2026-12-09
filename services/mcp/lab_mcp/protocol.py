@@ -2,17 +2,62 @@
 from __future__ import annotations
 
 import json
+import os
 from typing import Any, Optional
+from urllib.parse import urlsplit
 
-from .client import LabApiClient, LabApiClientError, redact_secrets
+from .client import LabApiClient, LabApiClientError, redact_secrets, redact_value
 from .skills_registry import SkillRegistry
 from .tools import ToolCallContext, build_tool_registry
 
 MCP_PROTOCOL_VERSION = "2025-03-26"
+MAX_BATCH_SIZE = 50
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 SERVER_INFO = {
     "name": "document-eval-playground-mcp",
     "version": "0.1.0",
 }
+
+
+def is_allowed_origin(
+    origin: Optional[str],
+    host_header: Optional[str] = None,
+    *,
+    extra_origins_env: Optional[str] = None,
+) -> bool:
+    """Validate HTTP Origin per MCP 2025-03-26 Streamable HTTP transport rules.
+
+    Non-browser callers that omit ``Origin`` are permitted; if ``Origin`` is sent,
+    it must be ``http``/``https`` and match either ``LAB_MCP_ALLOWED_ORIGINS``,
+    a loopback host (localhost / 127.0.0.1 / ::1), or the request ``Host`` hostname.
+    """
+    if origin is None:
+        return True
+    raw = origin.strip()
+    if not raw or raw.lower() == "null":
+        return False
+    try:
+        parsed = urlsplit(raw)
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        return False
+
+    env_val = extra_origins_env if extra_origins_env is not None else os.environ.get("LAB_MCP_ALLOWED_ORIGINS", "")
+    configured = {item.strip().rstrip("/") for item in env_val.split(",") if item.strip()}
+    normalized_origin = f"{parsed.scheme}://{parsed.netloc}".rstrip("/")
+    if normalized_origin in configured:
+        return True
+    if parsed.hostname.lower() in LOOPBACK_HOSTS:
+        return True
+    if host_header:
+        try:
+            host_parsed = urlsplit(f"http://{host_header.strip()}")
+            if host_parsed.hostname and parsed.hostname.lower() == host_parsed.hostname.lower():
+                return True
+        except ValueError:
+            pass
+    return False
 
 PROMPTS = [
     {
@@ -75,6 +120,34 @@ class McpServer:
         *,
         token: Optional[str] = None,
         default_project_id: Optional[str] = None,
+    ) -> Optional[dict[str, Any] | list[dict[str, Any]]]:
+        if isinstance(msg, list):
+            if not msg:
+                return _err(None, -32600, "Invalid Request: empty batch")
+            if len(msg) > MAX_BATCH_SIZE:
+                return _err(None, -32600, f"Invalid Request: batch exceeds {MAX_BATCH_SIZE} items")
+            responses: list[dict[str, Any]] = []
+            for item in msg:
+                res = await self._handle_single(
+                    item,
+                    token=token,
+                    default_project_id=default_project_id,
+                )
+                if res is not None:
+                    responses.append(res)
+            return responses if responses else None
+        return await self._handle_single(
+            msg,
+            token=token,
+            default_project_id=default_project_id,
+        )
+
+    async def _handle_single(
+        self,
+        msg: Any,
+        *,
+        token: Optional[str] = None,
+        default_project_id: Optional[str] = None,
     ) -> Optional[dict[str, Any]]:
         if not isinstance(msg, dict):
             return _err(None, -32600, "Invalid Request: expected JSON object")
@@ -131,7 +204,8 @@ class McpServer:
                 out = await self.tools[name].handler(ctx, arguments)
                 return _ok(req_id, self._tool_result(out, is_error=False))
             except LabApiClientError as exc:
-                return _ok(req_id, self._tool_result({"error": exc.to_dict()}, is_error=True))
+                safe_err = redact_value(exc.to_dict(), token or self.client.default_token)
+                return _ok(req_id, self._tool_result({"error": safe_err}, is_error=True))
             except Exception as exc:  # pragma: no cover - defensive boundary
                 safe_msg = redact_secrets(str(exc), token or self.client.default_token)
                 return _ok(
@@ -211,7 +285,8 @@ class McpServer:
                 try:
                     _, data = await self.client.request("GET", "/api/v1/submission-format", token=token)
                 except LabApiClientError as exc:
-                    return _err(req_id, -32000, exc.message, exc.to_dict())
+                    safe_err = redact_value(exc.to_dict(), token or self.client.default_token)
+                    return _err(req_id, -32000, safe_err["message"], safe_err)
                 return _ok(
                     req_id,
                     {
@@ -227,7 +302,8 @@ class McpServer:
                         "GET", "/api/v1/workspace", token=token, params={"project_id": project_id}
                     )
                 except LabApiClientError as exc:
-                    return _err(req_id, -32000, exc.message, exc.to_dict())
+                    safe_err = redact_value(exc.to_dict(), token or self.client.default_token)
+                    return _err(req_id, -32000, safe_err["message"], safe_err)
                 return _ok(
                     req_id,
                     {
