@@ -325,13 +325,67 @@ def _polarity(toks: list, i: int) -> set[str]:
     return out
 
 
+_LABEL_PREFIX_WORDS = {
+    "step", "item", "alarm", "error", "fault", "code", "fig", "figure", "table", "sec", "section",
+    "chapter", "clause", "part", "no", "num", "number", "id",
+}
+_LABEL_PREFIX_CJK = {"步", "驟", "項", "目", "條", "章", "節", "圖", "表", "警", "報", "碼", "號", "第"}
+_ASK_INTERROGATIVES = {"which", "what", "give", "state", "name", "list", "provide", "identify", "specify", "幾", "哪", "多", "少", "什", "啥"}
+_QUANTITY_FOLLOWERS = {"s", "sec", "secs", "second", "seconds", "ms", "us", "ns", "min", "mins", "minute", "minutes",
+                       "h", "hr", "hrs", "hour", "hours", "day", "days", "percent", "v", "mv", "kv", "a", "ma", "w", "kw", "mw",
+                       "hz", "khz", "mhz", "ghz", "c", "f", "k", "bytes", "kb", "mb", "gb", "tb", "times", "tests", "pages"}
+
+
+def _label_markers(toks: list[tuple[str, str]], idx: int) -> set[str]:
+    """Return structural/label prefix markers ('step', 'item', 'alarm', ...) around token ``idx``, or empty set if a quantity."""
+    if idx + 1 < len(toks) and toks[idx + 1][0] in _QUANTITY_FOLLOWERS:
+        return set()
+    prev1 = toks[idx - 1][0] if idx >= 1 else ""
+    prev2 = toks[idx - 2][0] if idx >= 2 else ""
+    next1 = toks[idx + 1][0] if idx + 1 < len(toks) else ""
+
+    markers: set[str] = set()
+    if prev1 in _LABEL_PREFIX_WORDS or prev1 in _LABEL_PREFIX_CJK:
+        markers.add(prev1)
+    if prev2 in _LABEL_PREFIX_WORDS and prev1 in {"id", "no", "num", "number", "code"}:
+        markers.add(prev2)
+        markers.add(prev1)
+    elif prev2 in _LABEL_PREFIX_CJK and prev1 in _LABEL_PREFIX_CJK:
+        markers.add(prev2)
+        markers.add(prev1)
+    if prev1 == "第" and next1 in _LABEL_PREFIX_CJK:
+        markers.add(next1)
+    return markers
+
+
+def _is_label_number(toks: list[tuple[str, str]], idx: int, question: str) -> bool:
+    """True when number at ``idx`` in a fact is an identifier/ordinal label (step 4, item 3, alarm id 12) NOT asked by ``question``.
+
+    Never treats 'page' as a label marker so page-number mismatches ('Text on page 1' vs 'page 7') continue to fail.
+    """
+    markers = _label_markers(toks, idx)
+    if not markers:
+        return False
+
+    q_toks = _tokens(question) if question else []
+    q_words = {t for t, _ in q_toks}
+    q_nums = {t for t, _ in q_toks if _is_number(t)}
+    if toks[idx][0] in q_nums:
+        return False
+    if markers == {"id"} and "id" in q_words:
+        return False
+    if (markers & q_words) and ((_ASK_INTERROGATIVES & q_words) or "?" in question or "？" in question):
+        return False
+    return True
+
+
 def span_check(fact: str, span: str, question: str = "", answer: str = "") -> tuple[str, str]:
     """Check the judge's ``stated`` against the SPAN it copied from the answer. Returns ("ok", ""), ("missing", code) or ("contradicted", "opposite_direction").
     ``question`` is the question the answer replies to: a direct answer ("60%.", "Ge2Sb2Te5 (GST)") does not repeat what the question already names.
     ``answer`` is the WHOLE answer: a number of the fact that stands anywhere in it satisfies PRESENCE (Issue #197: presence is never a demand to repeat).
-    A fact WITHOUT a number: the span together with the question must contain at least ``SPAN_MIN_COVERAGE`` of its content words AND the span must
-    itself carry at least one of the fact's words that the question does not have (the value or name), else ("missing", "span_does_not_carry_fact")
-    (a judge that says "stated" for a fact the answer only talks around copies a span without the fact's words).
+    A fact WITHOUT a number (or whose only numbers are unasked label/ordinal numbers): the span together with the question must contain at least
+    ``SPAN_MIN_COVERAGE`` of its content words AND the span must itself carry at least one of the fact's words that the question does not have
+    (the value or name), else ("missing", "span_does_not_carry_fact").
     A fact WITH numbers:
     * every number must be in the span, or in the answer, or be named by the question, else ("missing", "number_absent");
     * at least one of the fact's subjects (named entities within 8 tokens of a number, either side, not the reference of a comparison such as
@@ -344,7 +398,7 @@ def span_check(fact: str, span: str, question: str = "", answer: str = "") -> tu
     * a direction word within 3 tokens of the bound number that is the opposite of the fact's (and none of the same) gives ("contradicted", ...).
     Heuristic: a number written in words is not found; a restated comparison ("B is 19% higher than A" for "A is 19% lower than B") is downgraded."""
     f = _tokens(fact)
-    numbers = [(i, t) for i, (t, _) in enumerate(f) if _is_number(t)]
+    numbers = [(i, t) for i, (t, _) in enumerate(f) if _is_number(t) and not _is_label_number(f, i, question)]
     if not numbers:
         words = set(content_tokens(fact))
         in_span, in_question = set(content_tokens(span)), set(content_tokens(question))
@@ -356,8 +410,18 @@ def span_check(fact: str, span: str, question: str = "", answer: str = "") -> tu
     answer_numbers = {t for t, _ in _tokens(answer) if _is_number(t)}
     # a number the QUESTION itself names ("... published in 2015 ...?") is part of the reply even when the copied piece leaves it out
     question_numbers = {t for t, _ in _tokens(question) if _is_number(t)}
-    # ... but only when the span itself brings no OTHER number: "Text on page 7" for a fact about page 1 is a different value, not a gap the question fills
-    if {t for t in span_words if _is_number(t)} - {t for _, t in numbers} - question_numbers:
+    fact_num_set = {t for _, t in numbers}
+    fact_label_markers = {m for i, (t, _) in enumerate(f) if _is_number(t) for m in _label_markers(f, i)}
+    q_words = {t for t, _ in _tokens(question)} if question else set()
+    conflicting_span_nums = {
+        t
+        for j, (t, _) in enumerate(sp)
+        if _is_number(t)
+        and t not in fact_num_set
+        and t not in question_numbers
+        and (not _label_markers(sp, j) or bool(_label_markers(sp, j) & (fact_label_markers | q_words)))
+    }
+    if conflicting_span_nums:
         question_numbers = set()
     if any(t not in span_words and t not in answer_numbers and t not in question_numbers for _, t in numbers):
         return "missing", "number_absent"
