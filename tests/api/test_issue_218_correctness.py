@@ -118,6 +118,31 @@ class Issue218NumberAndScopeTests(unittest.TestCase):
             span_check("Text on page 1 takes 5 ms", "Text on page 7 takes 5 ms", "What happens in test 1?"),
             ("missing", "number_absent"),
         )
+        # Codex P1 regressions: conflicting named identifiers must fail even when question names the identifier
+        self.assertEqual(
+            span_check("Alarm 42 trips after 5 seconds", "Alarm 99 trips after 5 seconds", "What does alarm 42 do?"),
+            ("missing", "number_absent"),
+        )
+        alarm_out = _derive(
+            ["Alarm 42 trips after 5 seconds"],
+            "Alarm 99 trips after 5 seconds",
+            [("f1", "stated", "Alarm 99 trips after 5 seconds")],
+            question="What does alarm 42 do?",
+        )
+        self.assertEqual(alarm_out["correctness"].raw_value, 0.0)
+        self.assertIn("judge_overruled_by_number_check", alarm_out["correctness"].reason_codes)
+        self.assertEqual(
+            span_check("Step 4 turns off the auxiliary switch", "Step 9 turns off the auxiliary switch", "What happens in step 4?"),
+            ("missing", "number_absent"),
+        )
+        step_out = _derive(
+            ["Step 4 turns off the auxiliary switch"],
+            "Step 9 turns off the auxiliary switch",
+            [("f1", "stated", "Step 9 turns off the auxiliary switch")],
+            question="What happens in step 4?",
+        )
+        self.assertEqual(step_out["correctness"].raw_value, 0.0)
+        self.assertIn("judge_overruled_by_number_check", step_out["correctness"].reason_codes)
         self.assertEqual(
             span_check("Text on page 1", "Text on page 7", "Which statement says Text on pg (variant 1)?"),
             ("missing", "number_absent"),

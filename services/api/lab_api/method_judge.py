@@ -336,13 +336,10 @@ _QUANTITY_FOLLOWERS = {"s", "sec", "secs", "second", "seconds", "ms", "us", "ns"
                        "hz", "khz", "mhz", "ghz", "c", "f", "k", "bytes", "kb", "mb", "gb", "tb", "times", "tests", "pages"}
 
 
-def _is_label_number(toks: list[tuple[str, str]], idx: int, question: str) -> bool:
-    """True when number at ``idx`` in a fact is an identifier/ordinal label (step 4, item 3, alarm id 12) NOT asked by ``question``.
-
-    Never treats 'page' as a label marker so page-number mismatches ('Text on page 1' vs 'page 7') continue to fail.
-    """
+def _label_markers(toks: list[tuple[str, str]], idx: int) -> set[str]:
+    """Return structural/label prefix markers ('step', 'item', 'alarm', ...) around token ``idx``, or empty set if a quantity."""
     if idx + 1 < len(toks) and toks[idx + 1][0] in _QUANTITY_FOLLOWERS:
-        return False
+        return set()
     prev1 = toks[idx - 1][0] if idx >= 1 else ""
     prev2 = toks[idx - 2][0] if idx >= 2 else ""
     next1 = toks[idx + 1][0] if idx + 1 < len(toks) else ""
@@ -358,10 +355,23 @@ def _is_label_number(toks: list[tuple[str, str]], idx: int, question: str) -> bo
         markers.add(prev1)
     if prev1 == "第" and next1 in _LABEL_PREFIX_CJK:
         markers.add(next1)
+    return markers
+
+
+def _is_label_number(toks: list[tuple[str, str]], idx: int, question: str) -> bool:
+    """True when number at ``idx`` in a fact is an identifier/ordinal label (step 4, item 3, alarm id 12) NOT asked by ``question``.
+
+    Never treats 'page' as a label marker so page-number mismatches ('Text on page 1' vs 'page 7') continue to fail.
+    """
+    markers = _label_markers(toks, idx)
     if not markers:
         return False
 
-    q_words = {t for t, _ in _tokens(question)} if question else set()
+    q_toks = _tokens(question) if question else []
+    q_words = {t for t, _ in q_toks}
+    q_nums = {t for t, _ in q_toks if _is_number(t)}
+    if toks[idx][0] in q_nums:
+        return False
     if markers == {"id"} and "id" in q_words:
         return False
     if (markers & q_words) and ((_ASK_INTERROGATIVES & q_words) or "?" in question or "？" in question):
@@ -401,15 +411,17 @@ def span_check(fact: str, span: str, question: str = "", answer: str = "") -> tu
     # a number the QUESTION itself names ("... published in 2015 ...?") is part of the reply even when the copied piece leaves it out
     question_numbers = {t for t, _ in _tokens(question) if _is_number(t)}
     fact_num_set = {t for _, t in numbers}
-    extra_unlabelled_nums = {
+    fact_label_markers = {m for i, (t, _) in enumerate(f) if _is_number(t) for m in _label_markers(f, i)}
+    q_words = {t for t, _ in _tokens(question)} if question else set()
+    conflicting_span_nums = {
         t
         for j, (t, _) in enumerate(sp)
         if _is_number(t)
         and t not in fact_num_set
         and t not in question_numbers
-        and not _is_label_number(sp, j, "")
+        and (not _label_markers(sp, j) or bool(_label_markers(sp, j) & (fact_label_markers | q_words)))
     }
-    if extra_unlabelled_nums:
+    if conflicting_span_nums:
         question_numbers = set()
     if any(t not in span_words and t not in answer_numbers and t not in question_numbers for _, t in numbers):
         return "missing", "number_absent"
