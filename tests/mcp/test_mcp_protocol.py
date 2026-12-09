@@ -168,12 +168,39 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         mixed_res = await server.handle_request([
             {"jsonrpc": "2.0", "id": 10, "method": "ping"},
             {"jsonrpc": "2.0", "method": "notifications/initialized"},
+            {"jsonrpc": "2.0", "method": "unknown/notify"},
             {"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lab_list_skills", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 12, "method": "unknown/method"},
         ])
         self.assertIsInstance(mixed_res, list)
         assert isinstance(mixed_res, list)
-        self.assertEqual([r["id"] for r in mixed_res], [10, 11])
+        self.assertEqual([r["id"] for r in mixed_res], [10, 11, 12])
         self.assertEqual(mixed_res[1]["result"]["structuredContent"]["count"], 3)
+        self.assertEqual(mixed_res[2]["error"]["code"], -32601)
+
+        unknown_single = await server.handle_request({"jsonrpc": "2.0", "id": 13, "method": "does/not/exist"})
+        assert unknown_single is not None
+        self.assertEqual(unknown_single["error"]["code"], -32601)
+        unknown_notif = await server.handle_request({"jsonrpc": "2.0", "method": "does/not/exist"})
+        self.assertIsNone(unknown_notif)
+
+        bad_prompt_name = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 14, "method": "prompts/get", "params": {"name": ["not-a-str"]}}
+        )
+        assert bad_prompt_name is not None
+        self.assertEqual(bad_prompt_name["error"]["code"], -32602)
+
+        bad_prompt_args = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 15, "method": "prompts/get", "params": {"name": "question-generation-workflow", "arguments": []}}
+        )
+        assert bad_prompt_args is not None
+        self.assertEqual(bad_prompt_args["error"]["code"], -32602)
+
+        bad_tool_args = await server.handle_request(
+            {"jsonrpc": "2.0", "id": 16, "method": "tools/call", "params": {"name": "lab_list_skills", "arguments": []}}
+        )
+        assert bad_tool_args is not None
+        self.assertEqual(bad_tool_args["error"]["code"], -32602)
 
         self.assertTrue(is_allowed_origin(None))
         self.assertTrue(is_allowed_origin("http://localhost:5173"))

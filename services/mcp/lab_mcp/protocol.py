@@ -203,7 +203,8 @@ class McpServer:
 
         if method == "tools/call":
             name = params.get("name")
-            arguments = params.get("arguments") or {}
+            raw_arguments = params.get("arguments")
+            arguments = {} if raw_arguments is None else raw_arguments
             if not isinstance(name, str) or name not in self.tools:
                 return _err(req_id, -32602, f"Unknown tool: {name}")
             if not isinstance(arguments, dict):
@@ -333,7 +334,8 @@ class McpServer:
 
         if method == "prompts/get":
             pname = params.get("name")
-            pargs = params.get("arguments") or {}
+            raw_pargs = params.get("arguments")
+            pargs = {} if raw_pargs is None else raw_pargs
             if not isinstance(pargs, dict):
                 return _err(req_id, -32602, "Prompt arguments must be an object")
             skill_map = {
@@ -341,7 +343,7 @@ class McpServer:
                 "answer-and-score-workflow": "doc-eval-answer-score",
                 "workspace-resume-and-diagnostics": "doc-eval-workspace",
             }
-            if pname not in skill_map:
+            if not isinstance(pname, str) or pname not in skill_map:
                 return _err(req_id, -32602, f"Unknown prompt: {pname}")
             skill = self.skills.get_skill(skill_map[pname])
             ctx_note = f"Context arguments: {json.dumps(pargs, ensure_ascii=False)}\n\n" if pargs else ""
@@ -354,4 +356,4 @@ class McpServer:
                 },
             )
 
-        return None if is_notification else _err(req_id, -32601, f"Method not found: {method}")
+        return _err(req_id, -32601, f"Method not found: {method}")
