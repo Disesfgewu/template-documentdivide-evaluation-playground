@@ -182,6 +182,9 @@ class JudgeRunRealDbTests(GenerateApiFixtures, FreshDatabase):
                               "reason_codes = ARRAY['invalid_judge_reply', 'not_json'] WHERE evaluation_id = %s AND question_id = %s AND metric_name = %s", (ev, q, m))
             c.commit()
         _, damaged = self.scores(run, ev)
+        damaged_results = self.client.get(f"/api/v1/runs/{run['run_id']}/results", headers=self.headers(owner))
+        self.assertEqual(damaged_results.status_code, 200, damaged_results.text)
+        self.assertEqual(damaged_results.json()["judge"]["rejudge_eligible_errors"], 2)
         res = self.redo(project, owner, run, "judge_ok", judge_errors_only=True)
         self.assertEqual((res.status_code, res.json()["questions_to_judge_again"]), (202, 2), res.text)
         new, after = self.scores(run)
@@ -250,6 +253,7 @@ class JudgeRunRealDbTests(GenerateApiFixtures, FreshDatabase):
         self.assertEqual(started["answered_submissions"], answered)
         corr = self.metric(body, "correctness")
         self.assertEqual((corr["error"], corr["scored"]), (failed, answered + abst))
+        self.assertEqual(body["judge"]["rejudge_eligible_errors"], 0)
         faith = self.metric(body, "faithfulness")
         self.assertEqual((faith["scored"], faith["not_applicable"], faith["error"]), (answered, abst, failed))
         with self.connect() as c:

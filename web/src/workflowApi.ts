@@ -1046,6 +1046,7 @@ export type JudgeSummary = {
   judged_questions: number;
   questions_with_a_contradicted_fact: number;
   questions_overruled_by_number_check?: number;
+  rejudge_eligible_errors?: number;
   model: string;
   prompt_revision: string;
   limitation: string;

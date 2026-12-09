@@ -23,17 +23,17 @@ function upload(over: Partial<UploadedMethod> = {}, judged = false): UploadedMet
 }
 const RUNS: UploadedMethod[] = [upload()];
 
-function results(mean: number | null, judged: boolean) {
+function results(mean: number | null, judged: boolean, errorCount = 2, rejudgeEligible = 2) {
   const pending = (name: string) => ({ metric_name: name, scored: 0, not_applicable: 0, pending: 16, error: 2, mean: null });
   return { run_id: RUN1, evaluation: { id: "e1", grader_revision: "x", status: "provisional" }, provisional: true,
     metrics: [{ metric_name: "recall_at_k", scored: 18, not_applicable: 0, pending: 0, error: 0, mean: 80 },
-      judged ? { metric_name: "correctness", scored: 16, not_applicable: 0, pending: 0, error: 2, mean } : pending("correctness")],
-    judge: judged ? { judged_questions: 16, questions_with_a_contradicted_fact: 0, model: "m", prompt_revision: "judge-v1", limitation: "same provider/model family; uncalibrated; provisional" } : null };
+      judged ? { metric_name: "correctness", scored: 16, not_applicable: 0, pending: 0, error: errorCount, mean } : pending("correctness")],
+    judge: judged ? { judged_questions: 16, questions_with_a_contradicted_fact: 0, rejudge_eligible_errors: rejudgeEligible, model: "m", prompt_revision: "judge-v1", limitation: "same provider/model family; uncalibrated; provisional" } : null };
 }
 
 type Calls = { url: string; method: string; body?: string; auth: string | null }[];
 const NO_REVIEWS = { items: [], summary: { questions_reviewed: 0, reviewed_by: { human: 0, model_assisted: 0 }, judge_scored: 16, judge_mean: 40, reviewed_mean: 40, questions_in_reviewed_mean: 16, rule: "x" } };
-function backend(opts: { uploads?: unknown[]; uploadReply?: (body: Record<string, unknown>) => Response; judgedRuns?: string[]; reviews?: Record<string, unknown>; reviewsDenied?: boolean } = {}) {
+function backend(opts: { uploads?: unknown[]; uploadReply?: (body: Record<string, unknown>) => Response; judgedRuns?: string[]; reviews?: Record<string, unknown>; reviewsDenied?: boolean; correctnessErrorCount?: number; rejudgeEligibleErrors?: number } = {}) {
   const calls: Calls = [];
   const f = vi.fn(async (url: RequestInfo | URL, init?: RequestInit) => {
     const u = String(url);
@@ -68,7 +68,7 @@ function backend(opts: { uploads?: unknown[]; uploadReply?: (body: Record<string
     for (const run of [RUN1, RUN2]) {
       if (u.includes(`/api/v1/runs/${run}/results`)) {
         const judged = (opts.judgedRuns ?? []).includes(run) || calls.some((c) => c.url.includes("/judge-runs"));
-        return json({ ...results(run === RUN1 ? 75 : 60, judged), run_id: run,
+        return json({ ...results(run === RUN1 ? 75 : 60, judged, opts.correctnessErrorCount ?? 2, opts.rejudgeEligibleErrors ?? 2), run_id: run,
           source_checks: { total: 15, found: 12, not_found: 2, page_without_text: 1, excluded_from_judge: 3, page_only_retrieval_credit: 3, note: "x" } });
       }
     }
@@ -222,6 +222,19 @@ describe("DeveloperUploads (step 9)", () => {
     render(<DeveloperUploads {...common(f)} />);
     await waitFor(() => expect(screen.getByTestId("judge-cost")).toBeTruthy());
     expect(screen.queryByTestId("rejudge-errors")).toBeNull();
+  });
+
+  it("excludes ineligible correctness errors from the retry button and shows only the eligible count for mixed errors", async () => {
+    const excludedOnly = backend({ uploads: [upload({}, true)], judgedRuns: [RUN1], correctnessErrorCount: 3, rejudgeEligibleErrors: 0 });
+    const view = render(<DeveloperUploads {...common(excludedOnly.f)} />);
+    await waitFor(() => expect(screen.getByTestId("judge-limit")).toBeTruthy());
+    expect(screen.queryByTestId("rejudge-errors")).toBeNull();
+    view.unmount();
+
+    const mixed = backend({ uploads: [upload({}, true)], judgedRuns: [RUN1], correctnessErrorCount: 5, rejudgeEligibleErrors: 2 });
+    render(<DeveloperUploads {...common(mixed.f)} />);
+    const button = await screen.findByTestId("rejudge-errors");
+    expect(button.textContent).toContain("只重評出錯的題（2 題）");
   });
 });
 

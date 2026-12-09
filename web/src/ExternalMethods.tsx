@@ -408,7 +408,7 @@ function UploadCard({ u, result, reviews, common, onChanged }: { u: UploadedMeth
     setJudging(false);
     onChanged();
   }, [projectId, u.run_id, token, fetchFn, onChanged]);
-  const judgeErrors = result?.metrics.find((m) => m.metric_name === "correctness")?.error ?? 0;
+  const judgeErrors = result?.judge?.rejudge_eligible_errors ?? 0;
 
   const toggle = async () => {
     const next = !showDetail;
