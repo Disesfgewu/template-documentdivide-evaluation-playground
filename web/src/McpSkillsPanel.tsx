@@ -605,7 +605,7 @@ export function McpSkillsPanel({
                   2,
                 )
               : clientTab === "codex"
-                ? `codex mcp add document-eval-playground \\\n  --env LAB_API_URL=http://127.0.0.1:8000 \\\n  --env LAB_API_TOKEN="$LAB_API_TOKEN" \\\n  --env LAB_PROJECT_ID="$LAB_PROJECT_ID" \\\n  -- ./scripts/mcp-server.sh`
+                ? `codex mcp add document_eval_playground \\\n  --env LAB_API_URL=http://127.0.0.1:8000 \\\n  --env LAB_API_TOKEN="$LAB_API_TOKEN" \\\n  --env LAB_PROJECT_ID="$LAB_PROJECT_ID" \\\n  -- ./scripts/mcp-server.sh`
                 : JSON.stringify(
                     {
                       mcpServers: {

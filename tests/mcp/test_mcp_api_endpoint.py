@@ -76,6 +76,11 @@ class McpHttpEndpointTests(unittest.TestCase):
         parsed = json.loads(skills_res.json()["result"]["contents"][0]["text"])
         self.assertEqual({s["id"] for s in parsed["skills"]}, {"doc-eval-question-gen", "doc-eval-answer-score", "doc-eval-workspace"})
 
+        get_skill_res = self._rpc("tools/call", {"name": "lab_get_skill", "arguments": {"skill_id": "doc-eval-answer-score"}}, auth=False, project=False)
+        self.assertEqual(get_skill_res.status_code, 200)
+        self.assertFalse(get_skill_res.json()["result"]["isError"])
+        self.assertIn("lab_submit_answers", get_skill_res.json()["result"]["structuredContent"]["raw_markdown"])
+
         health_res = self._rpc("tools/call", {"name": "lab_health_status", "arguments": {}}, auth=False, project=False)
         self.assertEqual(health_res.status_code, 200)
         self.assertFalse(health_res.json()["result"]["isError"])

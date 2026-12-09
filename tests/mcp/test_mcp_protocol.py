@@ -60,6 +60,8 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
             json.dumps({"jsonrpc": "2.0", "id": 7, "method": "prompts/list"}),
             json.dumps({"jsonrpc": "2.0", "id": 8, "method": "prompts/get", "params": {"name": "question-generation-workflow"}}),
             json.dumps({"jsonrpc": "2.0", "id": 9, "method": "tools/call", "params": {"name": "lab_list_skills", "arguments": {"category": "scoring"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 10, "method": "tools/call", "params": {"name": "lab_get_skill", "arguments": {"skill_id": "doc-eval-question-gen"}}}),
+            json.dumps({"jsonrpc": "2.0", "id": 11, "method": "tools/call", "params": {"name": "lab_get_skill", "arguments": {"skill_id": "does-not-exist"}}}),
             "not-valid-json",
         ]) + "\n"
         out = io.StringIO()
@@ -67,15 +69,23 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(rc, 0)
 
         responses = [json.loads(line) for line in out.getvalue().strip().splitlines()]
-        # notifications/initialized produces no response; 9 requests + 1 parse error = 10 responses
-        self.assertEqual(len(responses), 10)
+        # notifications/initialized produces no response; 11 requests + 1 parse error = 12 responses
+        self.assertEqual(len(responses), 12)
         by_id = {r["id"]: r for r in responses if r["id"] is not None}
 
         self.assertEqual(by_id[1]["result"]["protocolVersion"], MCP_PROTOCOL_VERSION)
-        tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
-        self.assertIn("lab_generate_questions", tool_names)
-        self.assertIn("lab_submit_answers", tool_names)
-        self.assertIn("lab_start_judge_run", tool_names)
+        tools_by_name = {t["name"]: t for t in by_id[3]["result"]["tools"]}
+        self.assertIn("lab_generate_questions", tools_by_name)
+        self.assertIn("lab_submit_answers", tools_by_name)
+        self.assertIn("lab_start_judge_run", tools_by_name)
+        self.assertIn("lab_get_skill", tools_by_name)
+        self.assertTrue(tools_by_name["lab_list_skills"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["lab_get_skill"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["lab_health_status"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["lab_estimate_run"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools_by_name["lab_generate_questions"]["annotations"]["readOnlyHint"])
+        self.assertFalse(tools_by_name["lab_submit_answers"]["annotations"]["readOnlyHint"])
+        self.assertTrue(tools_by_name["lab_freeze_benchmark"]["annotations"]["destructiveHint"])
 
         uris = {r["uri"] for r in by_id[4]["result"]["resources"]}
         self.assertIn("lab://skills", uris)
@@ -87,6 +97,10 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(by_id[7]["result"]["prompts"]), 3)
         self.assertIn("Document QA Question Generation", by_id[8]["result"]["messages"][0]["content"]["text"])
         self.assertEqual(by_id[9]["result"]["structuredContent"]["count"], 1)
+        self.assertEqual(by_id[10]["result"]["structuredContent"]["id"], "doc-eval-question-gen")
+        self.assertIn("lab_generate_questions", by_id[10]["result"]["structuredContent"]["raw_markdown"])
+        self.assertTrue(by_id[11]["result"]["isError"])
+        self.assertEqual(by_id[11]["result"]["structuredContent"]["error"]["code"], "skill_not_found")
 
         parse_err = next(r for r in responses if r["id"] is None)
         self.assertEqual(parse_err["error"]["code"], -32700)

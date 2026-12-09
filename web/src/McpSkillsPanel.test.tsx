@@ -178,7 +178,7 @@ describe("McpSkillsPanel", () => {
     expect(screen.getByTestId("mcp-explorer-output").textContent).toContain("[REDACTED]");
 
     fireEvent.click(screen.getByRole("button", { name: "Codex CLI" }));
-    expect(screen.getByTestId("mcp-client-snippet").textContent).toContain("codex mcp add document-eval-playground");
+    expect(screen.getByTestId("mcp-client-snippet").textContent).toContain("codex mcp add document_eval_playground");
 
     fireEvent.click(screen.getByRole("button", { name: "AGY (Antigravity)" }));
     expect(screen.getByTestId("mcp-client-snippet").textContent).toContain("mcpServers");
