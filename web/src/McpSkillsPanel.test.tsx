@@ -35,7 +35,89 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
   const rpcCalls: { method: string; params?: Record<string, unknown>; auth: string | null; accept: string | null }[] = [];
   let submitCount = 0;
 
-  const fetchFn = vi.fn(async (_url: RequestInfo | URL, init?: RequestInit) => {
+  const cliCalls: { url: string; body?: Record<string, unknown> }[] = [];
+  const JOB_ID = "99999999-9999-9999-9999-999999999991";
+
+  const fetchFn = vi.fn(async (urlInfo: RequestInfo | URL, init?: RequestInit) => {
+    const url = String(urlInfo);
+    if (url.includes("/api/v1/cli-runner/status")) {
+      return new Response(
+        JSON.stringify({
+          enabled: true,
+          mcp_server_name: "document_eval_playground",
+          mcp_endpoint: "/api/v1/mcp",
+          clis: [
+            { cli: "claude", installed: true, binary: "claude", version: "2.1.337 (Claude Code)", mcp_installed: true, install_command: "" },
+            { cli: "codex", installed: true, binary: "codex", version: "codex-cli 0.173.0", mcp_installed: false, install_command: "" },
+            { cli: "agy", installed: true, binary: "agy", version: "1.0.0", mcp_installed: false, install_command: "" },
+          ],
+          skills: [],
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/cli-runner/install-mcp")) {
+      const body = JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>;
+      cliCalls.push({ url, body });
+      return new Response(
+        JSON.stringify({
+          cli: body.cli,
+          installed: true,
+          mcp_server_name: "document_eval_playground",
+          command_preview: `${body.cli} mcp add document_eval_playground`,
+          output: "Registered document_eval_playground",
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/api/v1/cli-runner/runs")) {
+      const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : undefined;
+      cliCalls.push({ url, body });
+      return new Response(
+        JSON.stringify({
+          job_id: JOB_ID,
+          project_id: P,
+          cli: body?.cli ?? "codex",
+          workflow: body?.workflow ?? "full_pipeline",
+          logical_id: "mcp-bench-1",
+          revision: 1,
+          status: "succeeded",
+          exit_code: 0,
+          elapsed_seconds: 1.2,
+          started_at: "2026-12-09T00:00:00Z",
+          output_tail: ["[codex] completed question generation and scoring report"],
+          summary: "completed",
+        }),
+        { status: 202, headers: { "Content-Type": "application/json" } },
+      );
+    }
+    if (url.includes("/report?format=markdown")) {
+      return new Response("# 評測與評分報告\n\n| correctness | 87.50 |\n", {
+        status: 200,
+        headers: { "Content-Type": "text/markdown" },
+      });
+    }
+    if (url.includes("/report")) {
+      return new Response(
+        JSON.stringify({
+          run_id: RUN1,
+          project_id: P,
+          evaluation: { id: "eval-1", grader_revision: "g1+llm-judge-1", status: "provisional", created_at: "2026-12-09T00:00:00Z" },
+          scale: "0-100",
+          provisional: true,
+          metrics: [
+            { metric_name: "correctness", scored: 10, not_applicable: 0, pending: 0, error: 0, mean: 87.5 },
+            { metric_name: "faithfulness", scored: 10, not_applicable: 0, pending: 0, error: 0, mean: 95.0 },
+          ],
+          submissions: { answered: 10, abstained_by_model: 0, no_answer_retrieval_only: 0, method_failures: {} },
+          source_checks: { total: 10, found: 10, not_found: 0, page_without_text: 0, excluded_from_judge: 0 },
+          judge: { judged_questions: 10, questions_with_a_contradicted_fact: 0, rejudge_eligible_errors: 0, model: "haiku", prompt_revision: "judge-v3.1" },
+          contains_gold: false,
+        }),
+        { status: 200, headers: { "Content-Type": "application/json" } },
+      );
+    }
+
     const req = JSON.parse(String(init?.body ?? "{}")) as {
       id?: number;
       method: string;
@@ -149,7 +231,7 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
     return ok({ isError: false, structuredContent: {} });
   }) as unknown as typeof fetch;
 
-  return { fetchFn, rpcCalls };
+  return { fetchFn, rpcCalls, cliCalls };
 }
 
 describe("McpSkillsPanel", () => {
@@ -234,5 +316,25 @@ describe("McpSkillsPanel", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "MCP & Skills" }));
     await waitFor(() => expect(screen.getByText("Skills over MCP 控制中心")).toBeTruthy());
+  });
+
+  it("supports one-click CLI MCP install, automated CLI execution, and Scoring Report viewing", async () => {
+    const { fetchFn, cliCalls } = mockMcpBackend();
+    render(<McpSkillsPanel fetchFn={fetchFn} devToken="tok" devProjectId={P} />);
+
+    await waitFor(() => expect(screen.getByTestId("cli-card-codex").textContent).toContain("已安裝 CLI"));
+
+    fireEvent.click(screen.getByTestId("btn-install-codex"));
+    await waitFor(() => expect(screen.getByTestId("cli-install-feedback").textContent).toContain("document_eval_playground"));
+    expect(cliCalls.some((c) => c.url.includes("install-mcp") && c.body?.cli === "codex")).toBe(true);
+
+    fireEvent.change(screen.getByLabelText("執行代理（本地 CLI）"), { target: { value: "codex" } });
+    fireEvent.click(screen.getByTestId("btn-start-cli-run"));
+    await waitFor(() => expect(screen.getByTestId("cli-run-log").textContent).toContain("completed question generation and scoring report"));
+
+    fireEvent.change(screen.getByLabelText("報告 Run ID (UUID)"), { target: { value: RUN1 } });
+    fireEvent.click(screen.getByTestId("btn-load-report"));
+    await waitFor(() => expect(screen.getByTestId("report-output").textContent).toContain("87.5%"));
+    expect(screen.getByTestId("report-output").textContent).toContain("correctness");
   });
 });

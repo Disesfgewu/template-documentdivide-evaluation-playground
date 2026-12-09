@@ -63,10 +63,11 @@ Add to your AGY `mcp_config.json`:
 }
 ```
 
-### 4. React Web Frontend
+### 4. React Web Frontend & Automated CLI Runner
 
-Open the **MCP & Skills** tab in the web UI (`web/src/McpSkillsPanel.tsx`). The frontend connects directly to `POST /api/v1/mcp` (proxied by Vite `/api` -> `LAB_API_URL`), performs an MCP `initialize` handshake, loads `lab://skills`, and provides interactive launchers for:
+Open the **MCP & Skills** tab in the web UI (`web/src/McpSkillsPanel.tsx`):
 
-- **Question Generation Skill (`doc-eval-question-gen`)**
-- **Answer Submission, Parsing & Scoring Skill (`doc-eval-answer-score`)**
-- **MCP Tool Explorer** & copyable client setup snippets for Claude Code, Codex, and AGY.
+1. **Detect Local CLIs & One-Click Install MCP**: Automatically probes `GET /api/v1/cli-runner/status` (`claude`, `codex`, `agy`) and lets users click **一鍵安裝 MCP** (`POST /api/v1/cli-runner/install-mcp`) without manual JSON editing.
+2. **Upload PDF/Answers & Auto-Run Local CLI**: Uploads attached files via `POST /api/v1/mcp` and launches non-interactive local CLI execution via `POST /api/v1/cli-runner/runs` (strict CLI allowlist, `shell=False`, env-only Bearer token isolation, and secret redaction in streamed logs).
+3. **Evaluation & Scoring Report Center**: Loads `GET /api/v1/runs/{run_id}/report` and exports Markdown (`?format=markdown`) or JSON reports adhering to role-based gold isolation.
+4. **Advanced `<details>`**: Preserves direct manual MCP tool launchers, **MCP Tool Explorer**, and copyable setup snippets.

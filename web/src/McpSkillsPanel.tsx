@@ -1,13 +1,25 @@
 import { useCallback, useEffect, useState } from "react";
 import {
+  cancelCliRun,
+  fetchCliRunnerStatus,
+  fetchRunReport,
+  fetchRunReportMarkdown,
+  getCliRun,
+  installCliMcp,
   mcpCallTool,
   mcpInitialize,
   mcpListTools,
   mcpNotifyInitialized,
   mcpReadResource,
+  startCliRun,
+  type CliName,
+  type CliRunJob,
+  type CliRunnerStatus,
+  type CliWorkflow,
   type McpInitializeResult,
   type McpSkillSummary,
   type McpToolSpec,
+  type RunReportJson,
 } from "./mcpApi";
 import { validateUuid } from "./workflowApi";
 
@@ -136,6 +148,27 @@ export function McpSkillsPanel({
   const [explorerArgs, setExplorerArgs] = useState("{}");
   const [explorerOut, setExplorerOut] = useState<string>("");
 
+  // End-user packaged CLI installer, Auto-Run & Report Center state
+  const [cliStatus, setCliStatus] = useState<CliRunnerStatus | null>(null);
+  const [cliStatusErr, setCliStatusErr] = useState<string | null>(null);
+  const [apiUrlInput, setApiUrlInput] = useState("http://127.0.0.1:8000");
+  const [installingCli, setInstallingCli] = useState<CliName | null>(null);
+  const [installFeedback, setInstallFeedback] = useState<string | null>(null);
+
+  const [selectedCli, setSelectedCli] = useState<CliName>("claude");
+  const [selectedWorkflow, setSelectedWorkflow] = useState<CliWorkflow>("full_pipeline");
+  const [autoPdfFile, setAutoPdfFile] = useState<File | null>(null);
+  const [autoAnswersJsonl, setAutoAnswersJsonl] = useState("");
+  const [autoNotes, setAutoNotes] = useState("");
+  const [cliJob, setCliJob] = useState<CliRunJob | null>(null);
+  const [cliRunErr, setCliRunErr] = useState<string | null>(null);
+  const [cliRunBusy, setCliRunBusy] = useState(false);
+
+  const [reportRunId, setReportRunId] = useState("");
+  const [reportData, setReportData] = useState<RunReportJson | null>(null);
+  const [reportErr, setReportErr] = useState<string | null>(null);
+  const [reportBusy, setReportBusy] = useState(false);
+
   const addTrace = useCallback((tool: string, ok: boolean, summary: string) => {
     setTrace((prev) => [
       { id: Date.now() + Math.random(), tool, ok, summary, at: new Date().toLocaleTimeString() },
@@ -174,9 +207,169 @@ export function McpSkillsPanel({
     }
   }, [token, projectId, fetchFn, selectedTool]);
 
+  const loadCliStatus = useCallback(async () => {
+    const res = await fetchCliRunnerStatus({ fetchFn });
+    if (res.ok) {
+      setCliStatus(res.data);
+      setCliStatusErr(null);
+      const firstInstalled = res.data.clis.find((c) => c.installed);
+      if (firstInstalled) setSelectedCli(firstInstalled.cli);
+    } else {
+      setCliStatusErr(res.error.message);
+    }
+  }, [fetchFn]);
+
   useEffect(() => {
     void connectMcp();
-  }, [connectMcp]);
+    void loadCliStatus();
+  }, [connectMcp, loadCliStatus]);
+
+  useEffect(() => {
+    if (!cliJob || (cliJob.status !== "running" && cliJob.status !== "cancelling")) return;
+    const timer = setInterval(() => {
+      void (async () => {
+        const res = await getCliRun(cliJob.job_id, { token, projectId, fetchFn });
+        if (res.ok) setCliJob(res.data);
+      })();
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [cliJob, token, projectId, fetchFn]);
+
+  const handleInstallCliMcp = async (cli: CliName) => {
+    setInstallingCli(cli);
+    setInstallFeedback(null);
+    const res = await installCliMcp(cli, apiUrlInput, { token, projectId, fetchFn });
+    setInstallingCli(null);
+    if (!res.ok) {
+      setInstallFeedback(`安裝 ${cli} MCP 失敗：${res.error.message}`);
+      return;
+    }
+    setInstallFeedback(`已將 ${res.data.mcp_server_name} 安裝至 ${cli}：${res.data.output}`);
+    void loadCliStatus();
+  };
+
+  const handleStartCliRun = async () => {
+    setCliRunBusy(true);
+    setCliRunErr(null);
+    let docIdForRun = documentId.trim() || undefined;
+    let runIdForRun = activeRunId.trim() || undefined;
+
+    if (autoPdfFile && (selectedWorkflow === "question_gen" || selectedWorkflow === "full_pipeline")) {
+      try {
+        const b64 = await fileToBase64(autoPdfFile);
+        const up = await callTool<{ document_version_id?: string; document_id?: string }>(
+          "lab_upload_document",
+          { pdf_base64: b64, logical_id: docLogicalId.trim() || undefined },
+          (m) => setCliRunErr(m),
+        );
+        if (!up) {
+          setCliRunBusy(false);
+          return;
+        }
+        docIdForRun = String(up.document_version_id ?? up.document_id ?? "");
+        if (docIdForRun) setDocumentId(docIdForRun);
+      } catch (e: unknown) {
+        setCliRunErr(e instanceof Error ? e.message : String(e));
+        setCliRunBusy(false);
+        return;
+      }
+    }
+
+    if (autoAnswersJsonl.trim() && selectedWorkflow === "answer_score") {
+      const sub = await callTool<{ run_id?: string }>(
+        "lab_submit_answers",
+        {
+          logical_id: scoreLogicalId.trim(),
+          revision: scoreRevision,
+          method_name: methodName.trim(),
+          method_version: methodVersion.trim() || undefined,
+          file_content: autoAnswersJsonl,
+          accept_partial: acceptPartial,
+        },
+        (m) => setCliRunErr(m),
+      );
+      if (!sub) {
+        setCliRunBusy(false);
+        return;
+      }
+      if (sub.run_id) {
+        runIdForRun = sub.run_id;
+        setActiveRunId(sub.run_id);
+        setReportRunId(sub.run_id);
+      }
+    }
+
+    const res = await startCliRun(
+      {
+        cli: selectedCli,
+        workflow: selectedWorkflow,
+        logical_id: selectedWorkflow === "answer_score" ? scoreLogicalId.trim() : benchLogicalId.trim(),
+        revision: selectedWorkflow === "answer_score" ? scoreRevision : benchRevision,
+        document_id: docIdForRun,
+        run_id: runIdForRun,
+        question_count: questionCount,
+        method_name: methodName.trim() || "cli-mcp-agent",
+        api_url: apiUrlInput,
+        prompt_notes: autoNotes.trim() || undefined,
+      },
+      { token, projectId, fetchFn },
+    );
+    setCliRunBusy(false);
+    if (!res.ok) {
+      setCliRunErr(res.error.message);
+      return;
+    }
+    setCliJob(res.data);
+  };
+
+  const handleCancelCliRun = async () => {
+    if (!cliJob) return;
+    const res = await cancelCliRun(cliJob.job_id, { token, projectId, fetchFn });
+    if (res.ok) setCliJob(res.data);
+  };
+
+  const handleLoadReport = async () => {
+    const rid = (reportRunId || activeRunId).trim();
+    if (!validateUuid(rid)) {
+      setReportErr("請輸入有效的 Run ID (UUID)");
+      return;
+    }
+    setReportBusy(true);
+    setReportErr(null);
+    const res = await fetchRunReport(rid, { token, projectId, fetchFn });
+    setReportBusy(false);
+    if (!res.ok) {
+      setReportErr(res.error.message);
+      return;
+    }
+    setReportData(res.data);
+  };
+
+  const triggerDownload = (filename: string, content: string, mime: string) => {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
+  const handleDownloadMarkdown = async () => {
+    const rid = (reportRunId || activeRunId).trim();
+    if (!validateUuid(rid)) {
+      setReportErr("請輸入有效的 Run ID (UUID)");
+      return;
+    }
+    const res = await fetchRunReportMarkdown(rid, { token, projectId, fetchFn });
+    if (!res.ok) {
+      setReportErr(res.error.message);
+      return;
+    }
+    triggerDownload(`run-${rid}-report.md`, res.data, "text/markdown;charset=utf-8");
+  };
 
   const callTool = useCallback(
     async <T = Record<string, unknown>>(
@@ -517,19 +710,25 @@ export function McpSkillsPanel({
     <section aria-label="MCP 與 Skills 整合介面" style={{ marginTop: "1rem" }}>
       <h2 className="page-title">Skills over MCP 控制中心</h2>
       <p className="muted">
-        同一個 MCP Server（<code>POST /api/v1/mcp</code> 與 stdio <code>scripts/mcp-server.sh</code>）可同時給 Claude Code、Codex、AGY 與前端觸發使用。
+        系統已將「出題流水線」與「作答解析評分」封裝為標準 Skills over MCP（<code>POST /api/v1/mcp</code> 與 <code>scripts/mcp-server.sh</code>）。
+        只需在此頁面一鍵安裝 MCP 至本地 CLI（Claude Code / Codex / AGY），上傳檔案即可自動呼叫 CLI 執行並產出評分報表。
       </p>
 
-      {/* Connection & Client Config Card */}
-      <div style={cardStyle} data-testid="mcp-connection-card">
+      {/* Section 1: Auth + Local CLI Detection & One-Click MCP Install */}
+      <div style={cardStyle} data-testid="cli-installer-section">
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
-          <h3 style={{ margin: 0 }}>1. MCP 連線與代理端設定</h3>
-          <button type="button" style={btnSecondary} onClick={() => void connectMcp()}>
-            重新測試 MCP 連線
-          </button>
+          <h3 style={{ margin: 0 }}>1. 本地 CLI 偵測與一鍵安裝 MCP</h3>
+          <div style={{ display: "flex", gap: "0.4rem", flexWrap: "wrap" }}>
+            <button type="button" style={btnSecondary} onClick={() => void loadCliStatus()}>
+              重新偵測 CLI
+            </button>
+            <button type="button" style={btnSecondary} onClick={() => void connectMcp()}>
+              重新測試 MCP
+            </button>
+          </div>
         </div>
 
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "0.75rem", marginTop: "0.75rem" }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(220px, 1fr))", gap: "0.75rem", marginTop: "0.75rem" }}>
           <div>
             <label htmlFor="mcp-token" style={{ display: "block", fontWeight: 600 }}>Bearer Token *</label>
             <input
@@ -554,6 +753,16 @@ export function McpSkillsPanel({
             />
             {projectId.trim() && !isProjectValid && <span className="small tone-bad">Project ID 必須為有效 UUID</span>}
           </div>
+          <div>
+            <label htmlFor="cli-api-url" style={{ display: "block", fontWeight: 600 }}>LAB API URL</label>
+            <input
+              id="cli-api-url"
+              type="text"
+              value={apiUrlInput}
+              onChange={(e) => setApiUrlInput(e.target.value)}
+              style={{ width: "100%" }}
+            />
+          </div>
         </div>
 
         <div style={{ marginTop: "0.75rem", display: "flex", gap: "0.5rem", alignItems: "center", flexWrap: "wrap" }}>
@@ -570,6 +779,276 @@ export function McpSkillsPanel({
             從 MCP 載入專案資料
           </button>
         </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(230px, 1fr))", gap: "0.75rem", marginTop: "0.85rem" }}>
+          {(cliStatus?.clis ?? [
+            { cli: "claude" as CliName, installed: false, binary: null, version: null, mcp_installed: false, install_command: "" },
+            { cli: "codex" as CliName, installed: false, binary: null, version: null, mcp_installed: false, install_command: "" },
+            { cli: "agy" as CliName, installed: false, binary: null, version: null, mcp_installed: false, install_command: "" },
+          ]).map((entry) => (
+            <div
+              key={entry.cli}
+              data-testid={`cli-card-${entry.cli}`}
+              style={{ border: "1px solid var(--border)", borderRadius: "8px", padding: "0.75rem", background: "#f9fafc" }}
+            >
+              <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.4rem" }}>
+                <strong style={{ textTransform: "uppercase" }}>
+                  {entry.cli === "claude" ? "Claude Code" : entry.cli === "codex" ? "Codex CLI" : "AGY CLI"}
+                </strong>
+                <span className={entry.installed ? "status-pill ok" : "status-pill"}>
+                  {entry.installed ? "已安裝 CLI" : "未偵測到"}
+                </span>
+              </div>
+              <div className="small muted" style={{ marginTop: "0.3rem", minHeight: "1.2rem" }}>
+                {entry.version ?? (cliStatusErr ? "離線或未偵測" : "請先安裝本機 CLI")}
+              </div>
+              <div style={{ marginTop: "0.5rem", display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.4rem", flexWrap: "wrap" }}>
+                <span className="small">{entry.mcp_installed ? "MCP 已註冊" : "MCP 尚未註冊"}</span>
+                <button
+                  type="button"
+                  style={btnPrimary}
+                  data-testid={`btn-install-${entry.cli}`}
+                  disabled={!entry.installed || installingCli !== null || !token.trim() || !isProjectValid}
+                  onClick={() => void handleInstallCliMcp(entry.cli)}
+                >
+                  {installingCli === entry.cli ? "安裝中…" : "一鍵安裝 MCP"}
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+        {installFeedback && (
+          <div className="box" data-testid="cli-install-feedback" style={{ marginTop: "0.65rem" }}>
+            {installFeedback}
+          </div>
+        )}
+      </div>
+
+      {/* Section 2: Upload PDF/Answers & Auto-Run Local CLI via MCP */}
+      <div style={cardStyle} data-testid="cli-autorun-section">
+        <h3 style={{ margin: "0 0 0.5rem" }}>2. 上傳檔案並自動呼叫本地 CLI 執行</h3>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(210px, 1fr))", gap: "0.6rem" }}>
+          <div>
+            <label htmlFor="autorun-cli-select" style={{ display: "block", fontWeight: 600 }}>執行代理（本地 CLI）</label>
+            <select
+              id="autorun-cli-select"
+              value={selectedCli}
+              onChange={(e) => setSelectedCli(e.target.value as CliName)}
+              style={{ width: "100%" }}
+            >
+              <option value="claude">Claude Code CLI</option>
+              <option value="codex">Codex CLI</option>
+              <option value="agy">AGY (Antigravity) CLI</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="autorun-workflow-select" style={{ display: "block", fontWeight: 600 }}>執行工作流（Skill）</label>
+            <select
+              id="autorun-workflow-select"
+              value={selectedWorkflow}
+              onChange={(e) => setSelectedWorkflow(e.target.value as CliWorkflow)}
+              style={{ width: "100%" }}
+            >
+              <option value="full_pipeline">一條龍：PDF 上傳 → 出題 → 作答評分報告</option>
+              <option value="question_gen">產生題目流水線（doc-eval-question-gen）</option>
+              <option value="answer_score">答案解析與評分（doc-eval-answer-score）</option>
+            </select>
+          </div>
+          <div>
+            <label htmlFor="autorun-bench-id" style={{ display: "block", fontWeight: 600 }}>Benchmark Logical ID</label>
+            <input
+              id="autorun-bench-id"
+              type="text"
+              value={selectedWorkflow === "answer_score" ? scoreLogicalId : benchLogicalId}
+              onChange={(e) => {
+                setBenchLogicalId(e.target.value);
+                setScoreLogicalId(e.target.value);
+              }}
+              style={{ width: "100%" }}
+            />
+          </div>
+          <div>
+            <label htmlFor="autorun-qcount" style={{ display: "block", fontWeight: 600 }}>目標題數</label>
+            <input
+              id="autorun-qcount"
+              type="number"
+              min={1}
+              max={1000}
+              value={questionCount}
+              onChange={(e) => setQuestionCount(Number(e.target.value) || 10)}
+              style={{ width: "100%" }}
+            />
+          </div>
+        </div>
+
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(260px, 1fr))", gap: "0.75rem", marginTop: "0.65rem" }}>
+          <div>
+            <label htmlFor="autorun-pdf-file" style={{ display: "block", fontWeight: 600 }}>上傳來源 PDF（自動呼叫 lab_upload_document）</label>
+            <input
+              id="autorun-pdf-file"
+              type="file"
+              accept="application/pdf,.pdf"
+              onChange={(e) => setAutoPdfFile(e.target.files?.[0] ?? null)}
+            />
+          </div>
+          <div>
+            <label htmlFor="autorun-notes" style={{ display: "block", fontWeight: 600 }}>補充指示（選填）</label>
+            <input
+              id="autorun-notes"
+              type="text"
+              value={autoNotes}
+              onChange={(e) => setAutoNotes(e.target.value)}
+              placeholder="例如：聚焦安全章節並產出 Markdown 評分摘要"
+              style={{ width: "100%" }}
+            />
+          </div>
+        </div>
+
+        {selectedWorkflow === "answer_score" && (
+          <div style={{ marginTop: "0.55rem" }}>
+            <label htmlFor="autorun-answers-jsonl" style={{ display: "block", fontWeight: 600 }}>
+              答案檔內容（選填，<code>lab-submission-1</code> JSONL；留空則由 CLI 依題庫執行方法並評分）
+            </label>
+            <textarea
+              id="autorun-answers-jsonl"
+              rows={3}
+              value={autoAnswersJsonl}
+              onChange={(e) => setAutoAnswersJsonl(e.target.value)}
+              placeholder={'{"question_id":"q-1","status":"answered","answer":"...","sources":[{"page":1,"text":"..."}]}'}
+              style={{ width: "100%", fontFamily: "monospace", fontSize: "0.82rem", padding: "0.45rem", borderRadius: "8px", border: "1px solid var(--border)" }}
+            />
+          </div>
+        )}
+
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", marginTop: "0.75rem", alignItems: "center" }}>
+          <button
+            type="button"
+            style={btnPrimary}
+            data-testid="btn-start-cli-run"
+            disabled={cliRunBusy || cliJob?.status === "running" || cliJob?.status === "cancelling" || !token.trim() || !isProjectValid}
+            onClick={() => void handleStartCliRun()}
+          >
+            {cliRunBusy ? "啟動中…" : "一鍵啟動本地 CLI 自動執行"}
+          </button>
+          {(cliJob?.status === "running" || cliJob?.status === "cancelling") && (
+            <button
+              type="button"
+              style={btnSecondary}
+              data-testid="btn-cancel-cli-run"
+              disabled={cliJob.status === "cancelling"}
+              onClick={() => void handleCancelCliRun()}
+            >
+              {cliJob.status === "cancelling" ? "中止中…" : "取消執行"}
+            </button>
+          )}
+          {cliJob && (
+            <span className={cliJob.status === "succeeded" ? "status-pill ok" : cliJob.status === "failed" ? "status-pill bad" : "status-pill"} data-testid="cli-job-status">
+              {cliJob.cli.toUpperCase()} ｜ {cliJob.status} ｜ {cliJob.elapsed_seconds}s
+            </span>
+          )}
+        </div>
+        {cliRunErr && <div role="alert" className="box box-error" data-testid="cli-run-error" style={{ marginTop: "0.5rem" }}>{cliRunErr}</div>}
+        {cliJob && (
+          <pre
+            data-testid="cli-run-log"
+            style={{ background: "#111827", color: "#e5e7eb", padding: "0.75rem", borderRadius: "8px", overflowX: "auto", fontSize: "0.8rem", marginTop: "0.6rem", maxHeight: "220px" }}
+          >
+            {cliJob.output_tail.length > 0 ? cliJob.output_tail.join("\n") : `[${cliJob.cli}] ${cliJob.summary}`}
+          </pre>
+        )}
+      </div>
+
+      {/* Section 3: Evaluation & Scoring Report Center */}
+      <div style={cardStyle} data-testid="report-center-section">
+        <h3 style={{ margin: "0 0 0.5rem" }}>3. 評測報表與評分報告中心</h3>
+        <div style={{ display: "flex", gap: "0.5rem", flexWrap: "wrap", alignItems: "end" }}>
+          <div style={{ flex: "1 1 260px" }}>
+            <label htmlFor="report-run-id" style={{ display: "block", fontWeight: 600 }}>報告 Run ID (UUID)</label>
+            <input
+              id="report-run-id"
+              type="text"
+              value={reportRunId || activeRunId}
+              onChange={(e) => setReportRunId(e.target.value)}
+              placeholder="貼上或自動帶入 Run UUID"
+              style={{ width: "100%" }}
+            />
+          </div>
+          <button
+            type="button"
+            style={btnPrimary}
+            data-testid="btn-load-report"
+            disabled={reportBusy || !token.trim()}
+            onClick={() => void handleLoadReport()}
+          >
+            {reportBusy ? "載入中…" : "載入評分報告"}
+          </button>
+          <button
+            type="button"
+            style={btnSecondary}
+            data-testid="btn-download-md-report"
+            disabled={!token.trim()}
+            onClick={() => void handleDownloadMarkdown()}
+          >
+            下載 Markdown 報表
+          </button>
+          {reportData && (
+            <button
+              type="button"
+              style={btnSecondary}
+              data-testid="btn-download-json-report"
+              onClick={() => triggerDownload(`run-${reportData.run_id}-report.json`, JSON.stringify(reportData, null, 2), "application/json")}
+            >
+              下載 JSON 報告
+            </button>
+          )}
+        </div>
+
+        {reportErr && <div role="alert" className="box box-error" data-testid="report-error" style={{ marginTop: "0.5rem" }}>{reportErr}</div>}
+
+        {reportData && (
+          <div data-testid="report-output" style={{ marginTop: "0.75rem" }}>
+            <div className="small muted" style={{ marginBottom: "0.5rem" }}>
+              Evaluation: <code>{reportData.evaluation.id}</code> ｜ Grader: <code>{reportData.evaluation.grader_revision}</code> ｜ Provisional: <code>{String(reportData.provisional)}</code>
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(155px, 1fr))", gap: "0.5rem" }}>
+              {reportData.metrics.map((m) => (
+                <div key={m.metric_name} style={{ border: "1px solid var(--border)", borderRadius: "8px", padding: "0.55rem" }}>
+                  <div className="small muted">{m.metric_name}</div>
+                  <strong style={{ fontSize: "1.15rem" }}>{m.mean !== null ? `${m.mean.toFixed(1)}%` : "—"}</strong>
+                  <div className="small muted">scored {m.scored} / err {m.error}</div>
+                </div>
+              ))}
+            </div>
+            {reportData.source_checks && (
+              <p className="small" style={{ marginTop: "0.5rem" }}>
+                引文核對：找到 {reportData.source_checks.found} / {reportData.source_checks.total}（未找到：{reportData.source_checks.not_found}）
+              </p>
+            )}
+            {reportData.judge && (
+              <p className="small" style={{ marginTop: "0.25rem" }}>
+                語義裁判（{reportData.judge.model} / {reportData.judge.prompt_revision}）：已判 {reportData.judge.judged_questions} 題，錯題待重判 {reportData.judge.rejudge_eligible_errors ?? 0} 題
+              </p>
+            )}
+            {reportData.reviews_summary && (
+              <p className="small" style={{ marginTop: "0.25rem" }}>
+                覆核分數：已覆核 {reportData.reviews_summary.questions_reviewed} 題（Judge mean: {reportData.reviews_summary.judge_mean ?? "—"} → Reviewed mean: {reportData.reviews_summary.reviewed_mean ?? "—"}）
+              </p>
+            )}
+          </div>
+        )}
+      </div>
+
+      {/* Advanced / Developer Manual MCP Tools (collapsible) */}
+      <details data-testid="advanced-mcp-details" style={{ marginTop: "1rem" }}>
+        <summary style={{ cursor: "pointer", fontWeight: 600, padding: "0.4rem 0" }}>
+          進階開發者模式：手動 CLI 設定範本、單步 MCP 觸發與 Tool Explorer
+        </summary>
+
+        {/* Connection & Client Config Card */}
+        <div style={cardStyle} data-testid="mcp-connection-card">
+          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: "0.5rem", flexWrap: "wrap" }}>
+            <h3 style={{ margin: 0 }}>手動代理端設定範本</h3>
+          </div>
 
         <div style={{ marginTop: "0.75rem" }}>
           <div style={{ display: "flex", gap: "0.4rem", marginBottom: "0.4rem" }}>
@@ -927,6 +1406,7 @@ export function McpSkillsPanel({
           </ul>
         )}
       </div>
+      </details>
     </section>
   );
 }
