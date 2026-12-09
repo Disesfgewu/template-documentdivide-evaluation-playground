@@ -142,6 +142,15 @@ def make_judge_hooks(store: LocalArtifactStore, run_id: uuid.UUID, scope: str = 
     def load(conn, benchmark_id) -> list[dict]:
         """Every question of the benchmark with its submission of this run, in order. Deterministic and read-only."""
         out = []
+        scope_map: dict[tuple, str] = {}
+        has_table = conn.execute("SELECT to_regclass('fact_scopes') IS NOT NULL").fetchone()
+        if has_table and has_table[0]:
+            for s_qid, s_idx, s_val in conn.execute(
+                "SELECT DISTINCT ON (question_id, fact_index) question_id, fact_index, scope "
+                "FROM fact_scopes WHERE benchmark_id = %s ORDER BY question_id, fact_index, seq DESC",
+                (benchmark_id,),
+            ).fetchall():
+                scope_map[(s_qid, int(s_idx))] = s_val
         subs = conn.execute(
             "SELECT q.id, q.question_key, q.ordinal, q.question_text, s.id, s.answer_status, s.failure_reason, s.payload_hash, a.object_key, a.size_bytes "
             "FROM active_questions q LEFT JOIN submissions s ON s.question_id = q.id AND s.run_id = %s AND s.status = 'accepted' "
@@ -150,12 +159,13 @@ def make_judge_hooks(store: LocalArtifactStore, run_id: uuid.UUID, scope: str = 
         for qid, qkey, ordinal, qtext, sid, status, failure, phash, object_key, size in subs:
             set_question(qkey, ordinal)
             item = {"qid": qid, "qkey": qkey, "ordinal": ordinal, "question": qtext, "sid": sid, "status": status, "failure": failure,
-                    "call_id": f"j{ordinal:04d}", "facts": None, "weights": None, "response": None, "claims": None}
+                    "call_id": f"j{ordinal:04d}", "facts": None, "weights": None, "fact_scopes": None, "response": None, "claims": None}
             gold = conn.execute("SELECT payload FROM gold_answers WHERE question_id = %s AND kind = 'semantic'", (qid,)).fetchone()
             facts = (gold[0].get("required_facts") if gold else None) or []
             if facts and all(isinstance(f, dict) and isinstance(f.get("statement"), str) and f.get("weight") is not None for f in facts):
                 item["facts"] = [f["statement"] for f in facts]
                 item["weights"] = [be._fraction(f["weight"]) for f in facts]
+                item["fact_scopes"] = [scope_map.get((qid, idx), "asked") for idx in range(len(facts))]
             if sid is not None and status == "answered" and failure is None:
                 data = store.open(object_key, expected_size=size, max_bytes=MAX_PAYLOAD_BYTES)
                 if hashlib.sha256(data).hexdigest() != phash:
@@ -206,29 +216,39 @@ def make_judge_hooks(store: LocalArtifactStore, run_id: uuid.UUID, scope: str = 
         # A "stated" is then checked against that SPAN (numbers, entities around them, direction); a failed check downgrades it to "missing",
         # or to "contradicted" when the span says the opposite. Every downgrade is recorded with its code.
         answer = it["response"].answer.text
+        scopes = it.get("fact_scopes") or ["asked"] * len(it["facts"])
         final: list[tuple[str, str]] = []
         decisions: list[str] = []
         downgrades: list[tuple[str, str]] = []
+        asked_contradicted = 0
         for label, v, span in verdict.facts:
+            idx = int(label[1:]) - 1
+            scope = scopes[idx] if idx < len(scopes) else "asked"
+            if scope == "context":
+                final.append((label, v))
+                decisions.append(f"{label}: {v} [context]")
+                continue
             said, code = v, ""
             if v in ("stated", "contradicted") and not span_in_answer(span, answer):
                 v, code = "missing", "judge_span_not_in_answer"
             elif v == "stated":
                 # the numbers and entities are read in the SENTENCE that holds the span (a condition may come before the copied piece)
-                new_v, why = span_check(it["facts"][int(label[1:]) - 1], expand_to_sentences(span, answer), it.get("question", ""), answer)
+                new_v, why = span_check(it["facts"][idx], expand_to_sentences(span, answer), it.get("question", ""), answer)
                 if new_v != "ok":
                     v, code = new_v, why
             if code:
                 downgrades.append((label, code))
                 log_op("judge_verdict_downgraded", question_key=qkey, ordinal=it["ordinal"], fact=label, judge_said=said,
                        now=v, reason=code, stage="judge")
+            if v == "contradicted":
+                asked_contradicted += 1
             final.append((label, v))
             decisions.append(f"{label}: {v}" + (f" (judge said {said})" if said != v else "") + (f" span={span[:120]!r}" if span else " no span")
                              + (f" DOWNGRADE {code}" if code else ""))
         overruled = [(l, c) for l, c in downgrades if c != "judge_span_not_in_answer"]
         span_missing = [(l, c) for l, c in downgrades if c == "judge_span_not_in_answer"]
         score = {label: Fraction(1) if v == "stated" else Fraction(0) for label, v in final}
-        facts = [(w, score[f"f{i}"]) for i, w in enumerate(it["weights"], start=1)]
+        asked_facts = [(it["weights"][i], score[f"f{i + 1}"]) for i, sc in enumerate(scopes) if sc == "asked"]
         # A claim with no passage the judge could see (an uploaded answer whose every quote was not found, or that cited nothing) is
         # unsupported BY CONSTRUCTION, whatever the model says: faithfulness and citation scores never get credit from an invented source.
         no_passage = {cid for cid, _, ids in it["claims"] if not ids}
@@ -237,11 +257,13 @@ def make_judge_hooks(store: LocalArtifactStore, run_id: uuid.UUID, scope: str = 
         supported = {cid: ((False, set()) if cid in no_passage else (ok, set(hids))) for cid, ok, hids in verdict.claims}
         citations = [(cit.claim_id, frozenset({cit.hit_id}), cit.hit_id in supported[cit.claim_id][1]) for cit in it["response"].citations]
         fully = sum(1 for ok, hids in supported.values() if ok and hids)
-        correctness = rules.correctness(qkey, facts, False, grader)
-        contradicted = sum(1 for _, v in final if v == "contradicted")
-        codes = (["contradicted_fact"] if contradicted else []) + (["judge_overruled_by_number_check"] if overruled else []) + (["judge_span_not_in_answer"] if span_missing else []) + [f"fact_downgraded:{label}:{why}" for label, why in downgrades]
-        if codes:          # the rule scores a contradicted fact as 0 like a missing one; the row says it was contradicted / overruled
-            correctness = correctness.model_copy(update={"reason_codes": codes})
+        if not asked_facts:
+            correctness = rules._error(qkey, "correctness", grader, ["no_asked_fact"])
+        else:
+            correctness = rules.correctness(qkey, asked_facts, False, grader)
+            codes = (["contradicted_fact"] if asked_contradicted else []) + (["judge_overruled_by_number_check"] if overruled else []) + (["judge_span_not_in_answer"] if span_missing else []) + [f"fact_downgraded:{label}:{why}" for label, why in downgrades]
+            if codes:          # the rule scores a contradicted fact as 0 like a missing one; the row says it was contradicted / overruled
+                correctness = correctness.model_copy(update={"reason_codes": codes})
         out = [correctness,
                rules.faithfulness(qkey, len(supported), sum(1 for ok, _ in supported.values() if ok), grader),
                rules.citation_precision(qkey, citations, True, grader),
@@ -298,7 +320,12 @@ def make_judge_hooks(store: LocalArtifactStore, run_id: uuid.UUID, scope: str = 
                 if it["facts"] is None:
                     results = [rules._error(qkey, m, grader, ["gold_facts_missing"]) for m in JUDGED_METRICS]
                 else:
-                    results = [rules.correctness(qkey, [(w, Fraction(0)) for w in it["weights"]], False, grader, abstained=True)]
+                    scopes = it.get("fact_scopes") or ["asked"] * len(it["weights"])
+                    asked_weights = [w for i, w in enumerate(it["weights"]) if scopes[i] == "asked"]
+                    if not asked_weights:
+                        results = [rules._error(qkey, "correctness", grader, ["no_asked_fact"])]
+                    else:
+                        results = [rules.correctness(qkey, [(w, Fraction(0)) for w in asked_weights], False, grader, abstained=True)]
                     results += [rules._na(qkey, m, grader, ["abstained"]) for m in JUDGED_METRICS[1:]]
             else:
                 judged = True
