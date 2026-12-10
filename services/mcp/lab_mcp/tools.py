@@ -364,6 +364,81 @@ async def _handle_generate_questions(ctx: ToolCallContext, args: dict[str, Any])
     return data
 
 
+async def _handle_get_generation_tasks(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    logical_id = _req_logical_id(args)
+    revision = _req_int(args, "revision", default=1, minimum=1)
+    params: dict[str, Any] = {"project_id": project_id}
+    qc = _opt_int(args, "question_count", minimum=1, maximum=1000)
+    if qc is not None:
+        params["question_count"] = qc
+    _, data = await ctx.client.request(
+        "GET",
+        f"/api/v1/benchmarks/{logical_id}/revisions/{revision}/generation-tasks",
+        token=ctx.token,
+        params=params,
+    )
+    return data
+
+
+async def _handle_submit_generated_questions(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    logical_id = _req_logical_id(args)
+    revision = _req_int(args, "revision", default=1, minimum=1)
+    raw_replies = args.get("replies")
+    if not isinstance(raw_replies, list):
+        raise LabApiClientError(400, "bad_request", "replies must be a list of call_id + reply items")
+    body: dict[str, Any] = {
+        "generator_model": _opt_str(args, "generator_model", 128) or "cli:agent",
+        "replies": raw_replies,
+    }
+    qc = _opt_int(args, "question_count", minimum=1, maximum=1000)
+    if qc is not None:
+        body["question_count"] = qc
+    _, data = await ctx.client.request(
+        "POST",
+        f"/api/v1/benchmarks/{logical_id}/revisions/{revision}/generated-questions",
+        token=ctx.token,
+        params={"project_id": project_id},
+        json_body=body,
+    )
+    return data
+
+
+async def _handle_get_validation_tasks(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    logical_id = _req_logical_id(args)
+    revision = _req_int(args, "revision", default=1, minimum=1)
+    _, data = await ctx.client.request(
+        "GET",
+        f"/api/v1/benchmarks/{logical_id}/revisions/{revision}/validation-tasks",
+        token=ctx.token,
+        params={"project_id": project_id},
+    )
+    return data
+
+
+async def _handle_submit_validation_verdicts(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    logical_id = _req_logical_id(args)
+    revision = _req_int(args, "revision", default=1, minimum=1)
+    raw_verdicts = args.get("verdicts")
+    if not isinstance(raw_verdicts, list):
+        raise LabApiClientError(400, "bad_request", "verdicts must be a list of validation verdict objects")
+    body: dict[str, Any] = {
+        "validator_model": _opt_str(args, "validator_model", 128) or "cli:agent",
+        "verdicts": raw_verdicts,
+    }
+    _, data = await ctx.client.request(
+        "POST",
+        f"/api/v1/benchmarks/{logical_id}/revisions/{revision}/validation-verdicts",
+        token=ctx.token,
+        params={"project_id": project_id},
+        json_body=body,
+    )
+    return data
+
+
 async def _handle_get_generation_progress(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
     project_id = ctx.project_id(args)
     logical_id = _req_logical_id(args)
@@ -887,8 +962,76 @@ def build_tool_registry() -> dict[str, ToolSpec]:
             annotations=_RO,
         ),
         ToolSpec(
+            name="lab_get_generation_tasks",
+            description="Fetch pinned-parse per-page prompts and bucket schemas (general, cross_page, confusable) so a local CLI agent (Claude/Codex/AGY) can generate questions directly with ZERO backend API key.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["logical_id"],
+                "properties": {
+                    **_bench_props(),
+                    "question_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+                },
+            },
+            handler=_handle_get_generation_tasks,
+            annotations=_RO,
+        ),
+        ToolSpec(
+            name="lab_submit_generated_questions",
+            description="Submit questions generated directly by a local CLI agent without LAB_GEN_API_KEY; backend validates contracts/attribution/grounding, deduplicates, and writes official questions + gold_answers.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["logical_id", "replies"],
+                "properties": {
+                    **_bench_props(),
+                    "generator_model": {"type": "string", "default": "cli:agent", "description": "Identifier such as cli:claude, cli:codex, cli:agy"},
+                    "question_count": {"type": "integer", "minimum": 1, "maximum": 1000},
+                    "replies": {
+                        "type": "array",
+                        "description": "List of {call_id, reply} or {call_id, reply_text} matching lab_get_generation_tasks",
+                        "items": {"type": "object"},
+                    },
+                },
+            },
+            handler=_handle_submit_generated_questions,
+            annotations=_WRITE,
+        ),
+        ToolSpec(
+            name="lab_get_validation_tasks",
+            description="Fetch validation prompts (grounding check input) for unvalidated questions so a local CLI agent can validate without LAB_GEN_API_KEY.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["logical_id"],
+                "properties": _bench_props(),
+            },
+            handler=_handle_get_validation_tasks,
+            annotations=_RO,
+        ),
+        ToolSpec(
+            name="lab_submit_validation_verdicts",
+            description="Submit CLI-evaluated validation verdicts (supported, answerable_from_evidence, needs_outside_context) without LAB_GEN_API_KEY; backend combines code grounding checks and writes question_validations.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["logical_id", "verdicts"],
+                "properties": {
+                    **_bench_props(),
+                    "validator_model": {"type": "string", "default": "cli:agent", "description": "Identifier such as cli:claude, cli:codex, cli:agy"},
+                    "verdicts": {
+                        "type": "array",
+                        "description": "List of {call_id, supported, answerable_from_evidence, needs_outside_context} or {call_id, verdict_text}",
+                        "items": {"type": "object"},
+                    },
+                },
+            },
+            handler=_handle_submit_validation_verdicts,
+            annotations=_WRITE,
+        ),
+        ToolSpec(
             name="lab_generate_questions",
-            description="Queue LLM question generation for a planned or validating benchmark (supports top-up by question_count).",
+            description="(Server-worker fallback requiring LAB_GEN_API_KEY) Queue LLM question generation for a planned or validating benchmark.",
             input_schema={
                 "type": "object",
                 "additionalProperties": False,
