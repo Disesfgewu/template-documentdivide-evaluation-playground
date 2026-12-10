@@ -113,6 +113,16 @@ _GOLD_FREE_TOOL_LIST = (
 )
 _GOLD_FREE_CLAUDE_TOOLS = ",".join(f"mcp__document-eval-playground__{t}" for t in _GOLD_FREE_TOOL_LIST)
 _GOLD_FREE_CLAUDE_DISALLOWED_TOOLS = "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Agent"
+_CODEX_GOLD_FREE_DISABLED_FEATURES = (
+    "shell_tool",
+    "unified_exec",
+    "apps",
+    "view_image",
+    "browser_use",
+    "computer_use",
+    "in_app_browser",
+)
+_REQUIRED_JOB_STR_FIELDS = ("job_id", "project_id", "cli", "workflow", "logical_id", "status", "started_at", "summary")
 
 
 def _resolve_state_file(state_dir: Path | None = None) -> Path:
@@ -157,6 +167,62 @@ def _reconcile_stale_jobs(jobs: dict[str, dict[str, Any]]) -> bool:
     return changed
 
 
+def _validate_shared_jobs(loaded: Any) -> dict[str, dict[str, Any]]:
+    """Fail closed unless loaded shared state is a dict of valid job record dicts."""
+    if not isinstance(loaded, dict):
+        raise ApiError(
+            503,
+            "cli_runner_state_corrupt",
+            "CLI runner shared state file has invalid schema; refusing to overwrite",
+        )
+    validated: dict[str, dict[str, Any]] = {}
+    for k, v in loaded.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            raise ApiError(
+                503,
+                "cli_runner_state_corrupt",
+                "CLI runner shared state entry has invalid schema; refusing to overwrite",
+            )
+        for field in _REQUIRED_JOB_STR_FIELDS:
+            if not isinstance(v.get(field), str):
+                raise ApiError(
+                    503,
+                    "cli_runner_state_corrupt",
+                    "CLI runner shared state record is missing required fields; refusing to overwrite",
+                )
+        if type(v.get("revision")) is not int:
+            raise ApiError(
+                503,
+                "cli_runner_state_corrupt",
+                "CLI runner shared state record has invalid revision; refusing to overwrite",
+            )
+        tail = v.get("output_tail")
+        if not isinstance(tail, list) or not all(isinstance(line, str) for line in tail):
+            raise ApiError(
+                503,
+                "cli_runner_state_corrupt",
+                "CLI runner shared state record has invalid output_tail; refusing to overwrite",
+            )
+        for opt_int in ("owner_pid", "child_pgid", "exit_code"):
+            val = v.get(opt_int)
+            if val is not None and type(val) is not int:
+                raise ApiError(
+                    503,
+                    "cli_runner_state_corrupt",
+                    "CLI runner shared state record has invalid integer field; refusing to overwrite",
+                )
+        for opt_num in ("started_epoch", "finished_epoch", "started_monotonic", "finished_at"):
+            val = v.get(opt_num)
+            if val is not None and (isinstance(val, bool) or not isinstance(val, (int, float))):
+                raise ApiError(
+                    503,
+                    "cli_runner_state_corrupt",
+                    "CLI runner shared state record has invalid numeric field; refusing to overwrite",
+                )
+        validated[k] = v
+    return validated
+
+
 def _with_shared_state(
     mutator: Callable[[dict[str, dict[str, Any]]], Any],
     *,
@@ -181,13 +247,7 @@ def _with_shared_state(
                             "cli_runner_state_corrupt",
                             "CLI runner shared state file is malformed; refusing to overwrite",
                         ) from exc
-                    if not isinstance(loaded, dict):
-                        raise ApiError(
-                            503,
-                            "cli_runner_state_corrupt",
-                            "CLI runner shared state file has invalid schema; refusing to overwrite",
-                        )
-                    jobs = loaded
+                    jobs = _validate_shared_jobs(loaded)
                 reconciled = _reconcile_stale_jobs(jobs)
                 result = mutator(jobs)
                 if write or reconciled:
@@ -531,6 +591,9 @@ def _build_run_command(
         ]
     if cli_name == "codex":
         if gold_free:
+            disable_args: list[str] = []
+            for feat in _CODEX_GOLD_FREE_DISABLED_FEATURES:
+                disable_args.extend(["--disable", feat])
             return [
                 binary_path,
                 "exec",
@@ -538,7 +601,9 @@ def _build_run_command(
                 "read-only",
                 "--ephemeral",
                 "--ignore-user-config",
+                "--ignore-rules",
                 "--skip-git-repo-check",
+                *disable_args,
                 "-C",
                 str(work_dir or REPO_ROOT),
                 "-c",
@@ -872,7 +937,7 @@ def _is_cancel_requested(job_id: str, state_dir: Path | None = None) -> bool:
     return False
 
 
-def _update_job(job_id: str, state_dir: Path | None = None, **fields: Any) -> None:
+def _update_job(job_id: str, state_dir: Path | None = None, *, strict: bool = False, **fields: Any) -> None:
     with _RUNS_LOCK:
         job = _RUNS.get(job_id)
         if job is not None:
@@ -885,6 +950,8 @@ def _update_job(job_id: str, state_dir: Path | None = None, **fields: Any) -> No
     try:
         _with_shared_state(_mutate, write=True, state_dir=state_dir)
     except ApiError as exc:
+        if strict:
+            raise
         logger.warning("cli_runner shared state update failed: %s", exc.code)
 
 
@@ -919,7 +986,11 @@ def _run_single_stage(
         with _RUNS_LOCK:
             _ACTIVE_PROCS[job_id] = proc
             early_cancel = bool(_RUNS.get(job_id, {}).get("cancel_requested"))
-        _update_job(job_id, state_dir, child_pgid=proc.pid)
+        try:
+            _update_job(job_id, state_dir, strict=True, child_pgid=proc.pid)
+        except ApiError:
+            _terminate_and_reap(proc)
+            raise
         if early_cancel or _is_cancel_requested(job_id, state_dir):
             _terminate_and_reap(proc)
             return True, False, None, total_bytes

@@ -580,7 +580,10 @@ class CliRunnerApiTests(unittest.TestCase):
         codex_ans = stages_codex[1][1]
         self.assertIn("--ephemeral", codex_ans)
         self.assertIn("--ignore-user-config", codex_ans)
+        self.assertIn("--ignore-rules", codex_ans)
         self.assertIn("--skip-git-repo-check", codex_ans)
+        for disabled_feat in cli_runner._CODEX_GOLD_FREE_DISABLED_FEATURES:
+            self.assertIn(f"--disable {disabled_feat}", " ".join(codex_ans))
         self.assertEqual(codex_ans[codex_ans.index("-C") + 1], str(gf_dir))
         codex_joined = " ".join(codex_ans)
         self.assertIn('mcp_servers.document_eval_playground.env.LAB_MCP_TOOL_PROFILE="gold_free"', codex_joined)
@@ -761,10 +764,13 @@ class CliRunnerApiTests(unittest.TestCase):
         self.assertEqual(ctx_corrupt.exception.code, "cli_runner_state_corrupt")
         self.assertEqual(state_file.read_text(encoding="utf-8"), corrupt_payload)
 
-        state_file.write_text("[1, 2, 3]", encoding="utf-8")
-        with self.assertRaises(ApiError) as ctx_schema:
-            cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
-        self.assertEqual(ctx_schema.exception.code, "cli_runner_state_corrupt")
+        for invalid_payload in ("[1, 2, 3]", '{"job": null}', '{"job": {}}'):
+            state_file.write_text(invalid_payload, encoding="utf-8")
+            with self.assertRaises(ApiError) as ctx_schema:
+                cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
+            self.assertEqual(ctx_schema.exception.status_code, 503)
+            self.assertEqual(ctx_schema.exception.code, "cli_runner_state_corrupt")
+            self.assertEqual(state_file.read_text(encoding="utf-8"), invalid_payload)
 
         with patch("lab_api.cli_runner.open", side_effect=OSError("disk full")):
             with self.assertRaises(ApiError) as ctx_io:
@@ -822,6 +828,55 @@ class CliRunnerApiTests(unittest.TestCase):
         self.assertEqual(reconciled["items"][0]["summary"], "interrupted by server restart")
         raw_saved = cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
         self.assertIsNone(raw_saved[sid]["child_pgid"])
+
+    def test_pgid_persistence_failure_terminates_child_and_fails_job(self) -> None:
+        from lab_api import cli_runner
+
+        cli_runner.reset_runs_state(self.state_dir)
+        job_id = str(uuid.uuid4())
+        cli_runner._RUNS[job_id] = {
+            "job_id": job_id,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "pgid-strict",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "child_pgid": None,
+            "exit_code": None,
+            "started_epoch": time.time(),
+            "finished_epoch": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        orig_with_shared = cli_runner._with_shared_state
+
+        def _fail_on_child_pgid(mutator, *, write=True, state_dir=None):
+            probe = {}
+            mutator(probe)
+            # Detect PGID update specifically by intercepting writes when _RUNS has child_pgid set
+            if write and cli_runner._RUNS.get(job_id, {}).get("child_pgid") is not None and cli_runner._RUNS.get(job_id, {}).get("status") == "running":
+                raise ApiError(503, "cli_runner_state_unavailable", "storage write failed")
+            return orig_with_shared(mutator, write=write, state_dir=state_dir)
+
+        with (
+            patch("lab_api.cli_runner._with_shared_state", side_effect=_fail_on_child_pgid),
+            patch("lab_api.cli_runner._terminate_and_reap", wraps=cli_runner._terminate_and_reap) as mock_reap,
+        ):
+            cli_runner._run_subprocess_worker(
+                job_id,
+                [sys.executable, "-c", "import time; time.sleep(10)"],
+                cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+                5.0,
+                "tok-123456",
+                self.state_dir,
+            )
+
+        self.assertGreaterEqual(mock_reap.call_count, 1)
+        self.assertEqual(cli_runner._RUNS[job_id]["status"], "failed")
+        self.assertIn("storage", cli_runner._RUNS[job_id]["summary"])
 
 
 if __name__ == "__main__":
