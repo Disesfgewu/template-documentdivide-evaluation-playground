@@ -180,10 +180,16 @@ def make_build_calls(page_chars: int = DEFAULT_PAGE_CHARS) -> Callable:
         have = dict(conn.execute("SELECT quota_bucket, count(*) FROM questions WHERE benchmark_id = %s GROUP BY 1",
                                  (benchmark_id,)).fetchall())
         # A top-up (Issue #215) asks again for the missing questions: the focus variant starts after the earlier runs, so the model is not
-        # shown the same prompts again (it would return the same questions, dropped as duplicates). Runs that made calls only: the job being
-        # built has not reserved anything yet, so an estimate and the real run agree.
-        base = int(conn.execute("SELECT count(DISTINCT l.job_id) FROM llm_calls l JOIN generate_jobs g ON g.project_id = l.project_id AND g.job_id = l.job_id "
-                                "WHERE l.project_id = %s AND l.benchmark_id = %s AND g.phase = 'generate'", (project_id, benchmark_id)).fetchone()[0])
+        # shown the same prompts again (it would return the same questions, dropped as duplicates). Counts BOTH worker jobs that recorded
+        # llm_calls AND completed CLI-native generate_jobs so CLI-only top-ups advance the prompt variant on every round too.
+        base = int(conn.execute(
+            "SELECT count(DISTINCT g.job_id) FROM generate_jobs g "
+            "LEFT JOIN llm_calls l ON l.project_id = g.project_id AND l.job_id = g.job_id "
+            "LEFT JOIN jobs j ON j.project_id = g.project_id AND j.id = g.job_id "
+            "WHERE g.project_id = %s AND g.benchmark_id = %s AND g.phase = 'generate' "
+            "AND (l.id IS NOT NULL OR (g.pricing_revision = 'cli-native' AND j.status::text = 'succeeded'))",
+            (project_id, benchmark_id),
+        ).fetchone()[0])
         needed = max(0, want_general - int(have.get("general", 0)))
         chosen = select_pages(sorted(pages), needed)
         seen: dict[int, int] = {}

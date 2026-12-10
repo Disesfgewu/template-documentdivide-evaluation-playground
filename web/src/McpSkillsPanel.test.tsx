@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { App } from "./App";
+import { fetchCliRunnerStatus } from "./mcpApi";
 import { McpSkillsPanel } from "./McpSkillsPanel";
 
 afterEach(cleanup);
@@ -112,7 +113,14 @@ function mockMcpBackend(opts: { rejectFirstSubmit?: boolean } = {}) {
           submissions: { answered: 10, abstained_by_model: 0, no_answer_retrieval_only: 0, method_failures: {} },
           source_checks: { total: 10, found: 10, not_found: 0, page_without_text: 0, excluded_from_judge: 0 },
           judge: { judged_questions: 10, questions_with_a_contradicted_fact: 0, rejudge_eligible_errors: 0, model: "haiku", prompt_revision: "judge-v3.1" },
-          contains_gold: false,
+          submission_items: [
+            {
+              question_id: "q-1",
+              status: "answered",
+              scores: { correctness: { status: "scored", value: 87.5, reason_codes: [] } },
+            },
+          ],
+          contains_gold: true,
         }),
         { status: 200, headers: { "Content-Type": "application/json" } },
       );
@@ -336,5 +344,35 @@ describe("McpSkillsPanel", () => {
     fireEvent.click(screen.getByTestId("btn-load-report"));
     await waitFor(() => expect(screen.getByTestId("report-output").textContent).toContain("87.5%"));
     expect(screen.getByTestId("report-output").textContent).toContain("correctness");
+  });
+
+  it("propagates external AbortSignal through restRequest timeout controller", async () => {
+    const ext = new AbortController();
+    let seenSignal: AbortSignal | undefined;
+    const hangingFetch = vi.fn((_url: RequestInfo | URL, init?: RequestInit) => {
+      seenSignal = init?.signal ?? undefined;
+      return new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => {
+          reject(new DOMException("Aborted", "AbortError"));
+        });
+      });
+    });
+
+    const p = fetchCliRunnerStatus({
+      fetchFn: hangingFetch,
+      signal: ext.signal,
+      timeoutMs: 30_000,
+    });
+    expect(seenSignal).toBeDefined();
+    expect(seenSignal).not.toBe(ext.signal);
+    expect(seenSignal?.aborted).toBe(false);
+    ext.abort();
+    const res = await p;
+    expect(res.ok).toBe(false);
+    if (!res.ok) {
+      expect(res.error.code).toBe("network_error");
+      expect(res.error.message).toMatch(/Aborted/);
+    }
+    expect(seenSignal?.aborted).toBe(true);
   });
 });

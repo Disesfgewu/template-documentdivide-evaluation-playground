@@ -4,7 +4,9 @@ from __future__ import annotations
 import io
 import os
 import sys
+import tempfile
 import time
+import tomllib
 import unittest
 import uuid
 from pathlib import Path
@@ -27,18 +29,40 @@ from lab_db.repo import Decision, PermissionDenied
 
 class CliRunnerApiTests(unittest.TestCase):
     def setUp(self) -> None:
+        from lab_api import cli_runner
+
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.tmp_dir = Path(self._tmp.name)
+        self.state_dir = self.tmp_dir / "cli-state"
+        self.codex_home = self.tmp_dir / "codex-home"
+        self.state_dir.mkdir(parents=True, exist_ok=True)
+        self.codex_home.mkdir(parents=True, exist_ok=True)
+
         env = {
             "LAB_ENV": "test",
             "LAB_PROVIDER_MODE": "mock",
             "LAB_DATABASE_URL": "postgresql://lab:secret@127.0.0.1:1/lab",
-            "LAB_ARTIFACT_ROOT": "/tmp/test-artifacts",
+            "LAB_ARTIFACT_ROOT": str(self.tmp_dir / "artifacts"),
+            "LAB_CLI_RUNNER_STATE_DIR": str(self.state_dir),
             "LAB_AUTH_SECRET": "test-auth-secret-1234",
+            "CODEX_HOME": str(self.codex_home),
         }
         with patch.dict(os.environ, env, clear=True):
             self.settings = load_settings()
+        self._env_patch = patch.dict(
+            os.environ,
+            {"CODEX_HOME": str(self.codex_home), "LAB_CLI_RUNNER_STATE_DIR": str(self.state_dir)},
+        )
+        self._env_patch.start()
+        self.addCleanup(self._env_patch.stop)
+        cli_runner.reset_runs_state(self.state_dir)
+        self.addCleanup(cli_runner.reset_runs_state, self.state_dir)
+
         self.app = create_app(self.settings, checks={})
         self.mock_conn = MagicMock()
         self.mock_store = MagicMock()
+        self.mock_store.root = self.state_dir
         self.app.dependency_overrides[get_db] = lambda: self.mock_conn
         self.app.dependency_overrides[get_store] = lambda: self.mock_store
         self.client = TestClient(self.app)
@@ -93,21 +117,37 @@ class CliRunnerApiTests(unittest.TestCase):
                 patch("lab_api.cli_runner.shutil.which", return_value="/usr/local/bin/codex"),
                 patch("lab_api.cli_runner.subprocess.run") as mock_run,
             ):
-                mock_run.return_value = SimpleNamespace(
-                    returncode=0,
-                    stdout=f"Added document_eval_playground with Bearer {self.token}\n",
-                    stderr="",
-                )
+                mock_run.side_effect = [
+                    SimpleNamespace(
+                        returncode=0,
+                        stdout=f"Added document_eval_playground with Bearer {self.token}\n",
+                        stderr="",
+                    ),
+                    SimpleNamespace(
+                        returncode=0,
+                        stdout="document_eval_playground  stdio  enabled\n",
+                        stderr="",
+                    ),
+                ]
                 r_ok = self.client.post("/api/v1/cli-runner/install-mcp", headers=self.headers, json={"cli": "codex"})
         self.assertEqual(r_ok.status_code, 200, r_ok.text)
         data = r_ok.json()
         self.assertTrue(data["installed"])
+        self.assertTrue(data["verified"])
         self.assertNotIn(self.token, r_ok.text)
         self.assertIn("[REDACTED]", data["output"])
-        # Confirm shell=False list invocation & placeholder env in args (no live token in argv!)
-        called_args = mock_run.call_args.args[0]
+        # Confirm shell=False list invocation & NO literal ${LAB_API_TOKEN}/${LAB_PROJECT_ID} in codex mcp add args
+        called_args = mock_run.call_args_list[0].args[0]
         self.assertEqual(called_args[0:4], ["/usr/local/bin/codex", "mcp", "add", "document_eval_playground"])
         self.assertNotIn(self.token, " ".join(called_args))
+        self.assertNotIn("${LAB_API_TOKEN}", " ".join(called_args))
+        self.assertNotIn("${LAB_PROJECT_ID}", " ".join(called_args))
+        # Confirm config.toml contains env_vars passthrough list
+        cfg = tomllib.loads((self.codex_home / "config.toml").read_text(encoding="utf-8"))
+        self.assertEqual(
+            cfg["mcp_servers"]["document_eval_playground"]["env_vars"],
+            ["LAB_API_URL", "LAB_API_TOKEN", "LAB_PROJECT_ID"],
+        )
 
     def test_start_poll_and_cancel_cli_run_with_secret_redaction(self) -> None:
         class _FakeProc:
@@ -476,6 +516,189 @@ class CliRunnerApiTests(unittest.TestCase):
             self.assertIn("text/markdown", r_md.headers["content-type"])
             self.assertIn("correctness", r_md.text)
             self.assertIn("85.00", r_md.text)
+
+    def test_ensure_codex_env_vars_updates_existing_and_preserves_other_sections(self) -> None:
+        from lab_api import cli_runner
+
+        cfg_path = self.codex_home / "config.toml"
+        cfg_path.write_text(
+            '[mcp_servers.other]\ncommand = "/bin/true"\n\n'
+            '[mcp_servers.document_eval_playground]\ncommand = "/app/scripts/mcp-server.sh"\nenv_vars = ["OLD_VAR"]\n\n'
+            '[mcp_servers."document_eval_playground".env]\nLAB_API_URL = "http://127.0.0.1:8000"\n',
+            encoding="utf-8",
+        )
+        out_path = cli_runner._ensure_codex_env_vars(codex_home=self.codex_home)
+        self.assertEqual(out_path, cfg_path)
+        parsed = tomllib.loads(cfg_path.read_text(encoding="utf-8"))
+        self.assertEqual(parsed["mcp_servers"]["other"]["command"], "/bin/true")
+        self.assertEqual(
+            parsed["mcp_servers"]["document_eval_playground"]["env_vars"],
+            ["LAB_API_URL", "LAB_API_TOKEN", "LAB_PROJECT_ID"],
+        )
+        self.assertEqual(
+            parsed["mcp_servers"]["document_eval_playground"]["env"]["LAB_API_URL"],
+            "http://127.0.0.1:8000",
+        )
+
+    def test_stage_isolation_for_full_pipeline_and_answer_score(self) -> None:
+        from lab_api import cli_runner
+
+        req_full = cli_runner.StartCliRunRequest(cli="claude", workflow="full_pipeline", logical_id="b1", revision=1, question_count=4)
+        stages_full = cli_runner._build_stage_commands(req_full, "/usr/bin/claude", self.project_id, "http://127.0.0.1:8000")
+        self.assertEqual([name for name, _ in stages_full], ["question_gen", "answer", "judge"])
+        qgen_cmd, ans_cmd, judge_cmd = [cmd for _, cmd in stages_full]
+        self.assertIn("mcp__document-eval-playground__*", qgen_cmd)
+        self.assertIn("mcp__document-eval-playground__*", judge_cmd)
+        allowed_ans = ans_cmd[ans_cmd.index("--allowedTools") + 1]
+        self.assertEqual(allowed_ans, cli_runner._GOLD_FREE_CLAUDE_TOOLS)
+        self.assertNotIn("lab_get_judge_tasks", allowed_ans)
+        self.assertNotIn("lab_get_generation_tasks", allowed_ans)
+        self.assertNotIn("lab_freeze_benchmark", allowed_ans)
+        self.assertIn("lab_export_questions", allowed_ans)
+        self.assertIn("lab_submit_answers", allowed_ans)
+
+        req_ans = cli_runner.StartCliRunRequest(cli="claude", workflow="answer_score", logical_id="b1", revision=1)
+        stages_ans = cli_runner._build_stage_commands(req_ans, "/usr/bin/claude", self.project_id, "http://127.0.0.1:8000")
+        self.assertEqual([name for name, _ in stages_ans], ["answer", "judge"])
+
+        req_judge = cli_runner.StartCliRunRequest(cli="claude", workflow="answer_score", logical_id="b1", revision=1, run_id=uuid.uuid4())
+        stages_judge = cli_runner._build_stage_commands(req_judge, "/usr/bin/claude", self.project_id, "http://127.0.0.1:8000")
+        self.assertEqual([name for name, _ in stages_judge], ["judge"])
+
+        # Multi-stage worker stops on first failing stage without invoking subsequent stages
+        flag_file = self.tmp_dir / "stage2_ran.flag"
+        job_multi = str(uuid.uuid4())
+        cli_runner._RUNS[job_multi] = {
+            "job_id": job_multi,
+            "project_id": str(self.project_id),
+            "cli": "claude",
+            "workflow": "full_pipeline",
+            "logical_id": "b1",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "exit_code": None,
+            "started_epoch": time.time(),
+            "finished_epoch": None,
+            "started_monotonic": time.monotonic(),
+            "finished_at": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        stages = [
+            ("question_gen", [sys.executable, "-c", "print('stage1 fail'); raise SystemExit(2)"]),
+            ("answer", [sys.executable, "-c", f"open({str(flag_file)!r}, 'w').write('ran')"]),
+        ]
+        cli_runner._run_subprocess_worker(
+            job_multi,
+            stages,
+            cli_runner._build_cli_env("http://127.0.0.1:8000", "tok-123456", self.project_id),
+            5.0,
+            "tok-123456",
+            self.state_dir,
+        )
+        self.assertEqual(cli_runner._RUNS[job_multi]["status"], "failed")
+        self.assertEqual(cli_runner._RUNS[job_multi]["exit_code"], 2)
+        self.assertFalse(flag_file.exists())
+
+    def test_report_markdown_formats_submission_items_with_status_and_value(self) -> None:
+        from lab_api import cli_runner
+
+        md = cli_runner._format_markdown_report(
+            {
+                "run_id": str(uuid.uuid4()),
+                "evaluation": {"id": str(uuid.uuid4()), "grader_revision": "g1+cli:claude", "status": "complete"},
+                "provisional": False,
+                "metrics": [{"metric_name": "correctness", "scored": 1, "not_applicable": 0, "pending": 0, "error": 0, "mean": 100.0}],
+                "submissions": {"answered": 1, "abstained_by_model": 0, "no_answer_retrieval_only": 0},
+                "submission_items": [
+                    {
+                        "question_id": "q-123",
+                        "status": "answered",
+                        "scores": {
+                            "correctness": {"status": "scored", "value": 100.0},
+                            "faithfulness": {"status": "scored", "value": 50.0},
+                        },
+                    }
+                ],
+            }
+        )
+        self.assertIn("**`q-123`**（`answered`）：correctness=100.00, faithfulness=50.00", md)
+        self.assertNotIn("unknown", md)
+        self.assertNotIn("None", md)
+
+    def test_shared_job_state_persists_across_workers_and_reconciles_dead_pid(self) -> None:
+        from lab_api import cli_runner
+
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner.shutil.which", return_value=sys.executable),
+            patch("lab_api.cli_runner._build_run_command", return_value=[sys.executable, "-c", "import time; time.sleep(5)"]),
+        ):
+            started = cli_runner._do_start_run(
+                self.mock_conn,
+                self.actor_id,
+                self.project_id,
+                self.token,
+                cli_runner.StartCliRunRequest(cli="codex", workflow="question_gen", logical_id="b-shared", revision=1),
+                state_dir=self.state_dir,
+            )
+            job_id = started["job_id"]
+            # Simulate another worker without in-process _RUNS state reading & cancelling via shared file
+            with cli_runner._RUNS_LOCK:
+                proc = cli_runner._ACTIVE_PROCS.get(job_id)
+                cli_runner._RUNS.clear()
+                cli_runner._ACTIVE_PROCS.clear()
+
+            listed = cli_runner._do_list_runs(self.mock_conn, self.actor_id, self.project_id, state_dir=self.state_dir)
+            self.assertTrue(any(it["job_id"] == job_id for it in listed["items"]))
+            fetched = cli_runner._do_get_run(self.mock_conn, self.actor_id, self.project_id, job_id, state_dir=self.state_dir)
+            self.assertEqual(fetched["status"], "running")
+
+            cancelled = cli_runner._do_cancel_run(self.mock_conn, self.actor_id, self.project_id, job_id, state_dir=self.state_dir)
+            self.assertEqual(cancelled["status"], "cancelling")
+            self.assertTrue(cli_runner._is_cancel_requested(job_id, self.state_dir))
+            if proc is not None:
+                cli_runner._signal_process_group(proc, cli_runner.signal.SIGKILL)
+            for _ in range(40):
+                cur = cli_runner._do_get_run(self.mock_conn, self.actor_id, self.project_id, job_id, state_dir=self.state_dir)
+                if cur["status"] not in cli_runner.ACTIVE_JOB_STATUSES:
+                    break
+                time.sleep(0.03)
+
+        # Dead owner PID on another worker is reconciled to failed & releases concurrency slots
+        stale_jobs = {}
+        for i in range(cli_runner.MAX_CONCURRENT_RUNS):
+            sid = str(uuid.uuid4())
+            stale_jobs[sid] = {
+                "job_id": sid,
+                "project_id": str(self.project_id),
+                "cli": "codex",
+                "workflow": "question_gen",
+                "logical_id": f"stale-{i}",
+                "revision": 1,
+                "status": "running",
+                "cancel_requested": False,
+                "owner_pid": 99999999,
+                "owner_worker_id": "dead-worker-0",
+                "exit_code": None,
+                "started_epoch": time.time() - 30.0,
+                "finished_epoch": None,
+                "started_at": "2026-12-09T00:00:00Z",
+                "output_tail": [],
+                "summary": "running",
+            }
+        cli_runner._with_shared_state(lambda jobs: jobs.update(stale_jobs), write=True, state_dir=self.state_dir)
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner._is_pid_alive", return_value=False),
+        ):
+            reconciled_list = cli_runner._do_list_runs(self.mock_conn, self.actor_id, self.project_id, state_dir=self.state_dir)
+        stale_statuses = {it["job_id"]: it for it in reconciled_list["items"]}
+        for sid in stale_jobs:
+            self.assertEqual(stale_statuses[sid]["status"], "failed")
+            self.assertEqual(stale_statuses[sid]["summary"], "interrupted by server restart")
 
 
 if __name__ == "__main__":
