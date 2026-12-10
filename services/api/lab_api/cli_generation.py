@@ -35,8 +35,19 @@ from .validate_questions import (
     make_on_results as make_val_on_results,
 )
 
-_GEN_CALL_ID_RE = re.compile(r"^(?:g\d{1,6}-p\d{1,6}|x\d{1,6}-p\d{1,6}-p\d{1,6}|c\d{1,6}-a\d{1,6}-d\d{1,6})$")
-_VAL_CALL_ID_RE = re.compile(r"^v\d{1,6}$")
+_GEN_CALL_ID_RE = re.compile(r"^(?:g(\d{1,6})-p(\d{1,6})|x(\d{1,6})-p(\d{1,6})-p(\d{1,6})|c(\d{1,6})-a(\d{1,6})-d(\d{1,6}))$")
+_VAL_CALL_ID_RE = re.compile(r"^v(\d{1,6})$")
+
+
+def _canonical_gen_key(cid: str) -> Optional[tuple[Any, ...]]:
+    m = _GEN_CALL_ID_RE.fullmatch(cid)
+    if m is None:
+        return None
+    if m.group(1) is not None:
+        return ("general", int(m.group(1)), int(m.group(2)))
+    if m.group(3) is not None:
+        return ("cross_page", int(m.group(3)), int(m.group(4)), int(m.group(5)))
+    return ("confusable", int(m.group(6)), int(m.group(7)), int(m.group(8)))
 
 
 def _bucket_for_call_id(cid: str) -> str:
@@ -178,13 +189,16 @@ def submit_generated_questions(
 
     rows: list[dict[str, str]] = []
     seen_cids: set[str] = set()
+    seen_keys: set[tuple[Any, ...]] = set()
     for idx, item in enumerate(replies):
         cid = str(item.get("call_id") or "").strip()
-        if not _GEN_CALL_ID_RE.fullmatch(cid):
+        ckey = _canonical_gen_key(cid)
+        if ckey is None:
             raise ApiError(400, "bad_request", f"replies[{idx}].call_id is missing or malformed")
-        if cid in seen_cids:
+        if cid in seen_cids or ckey in seen_keys:
             raise ApiError(400, "bad_request", f"duplicate call_id in replies: {cid}")
         seen_cids.add(cid)
+        seen_keys.add(ckey)
         if item.get("reply_text") is not None:
             text = str(item["reply_text"])
         elif isinstance(item.get("reply"), dict):
@@ -334,14 +348,16 @@ def submit_validation_verdicts(
         raise ApiError(400, "bad_request", "validator_model must be between 1 and 128 characters")
 
     rows: list[dict[str, str]] = []
-    seen_cids: set[str] = set()
+    seen_ordinals: set[int] = set()
     for idx, item in enumerate(verdicts):
         cid = str(item.get("call_id") or "").strip()
-        if not _VAL_CALL_ID_RE.fullmatch(cid):
+        m = _VAL_CALL_ID_RE.fullmatch(cid)
+        if m is None:
             raise ApiError(400, "bad_request", f"verdicts[{idx}].call_id must match vNNNN")
-        if cid in seen_cids:
-            raise ApiError(400, "bad_request", f"duplicate call_id in verdicts: {cid}")
-        seen_cids.add(cid)
+        ordinal = int(m.group(1))
+        if ordinal in seen_ordinals:
+            raise ApiError(400, "bad_request", f"duplicate call_id in verdicts: {cid} (ordinal {ordinal})")
+        seen_ordinals.add(ordinal)
         if item.get("verdict_text") is not None:
             text = str(item["verdict_text"])
         else:

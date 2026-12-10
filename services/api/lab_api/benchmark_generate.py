@@ -277,7 +277,7 @@ router.add_api_route("/api/v1/benchmarks/{logical_id}/revisions/{revision}/gener
 
 
 class GeneratedReplyItemRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     call_id: str = Field(min_length=3, max_length=64)
     reply: Optional[dict[str, Any]] = None
@@ -285,7 +285,7 @@ class GeneratedReplyItemRequest(BaseModel):
 
 
 class SubmitGeneratedQuestionsRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     generator_model: str = Field(default="cli:agent", min_length=1, max_length=128)
     question_count: Optional[int] = Field(default=None, ge=1, le=1000)
@@ -293,7 +293,7 @@ class SubmitGeneratedQuestionsRequest(BaseModel):
 
 
 class ValidationVerdictItemRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     call_id: str = Field(min_length=2, max_length=32)
     supported: Optional[bool] = None
@@ -303,7 +303,7 @@ class ValidationVerdictItemRequest(BaseModel):
 
 
 class SubmitValidationVerdictsRequest(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="forbid", strict=True)
 
     validator_model: str = Field(default="cli:agent", min_length=1, max_length=128)
     verdicts: list[ValidationVerdictItemRequest]

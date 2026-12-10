@@ -109,6 +109,27 @@ class CliGenerationApiTests(unittest.TestCase):
             )
             self.assertEqual(missing_bools.status_code, 400)
 
+            for bad_bool in ("true", 1, 0):
+                coerced = self.client.post(
+                    "/api/v1/benchmarks/b1/revisions/1/validation-verdicts",
+                    headers=self.headers,
+                    json={"validator_model": "cli:claude", "verdicts": [{"call_id": "v0001", "supported": bad_bool, "answerable_from_evidence": True, "needs_outside_context": False}]},
+                )
+                self.assertEqual(coerced.status_code, 400)
+
+            alias_dup = self.client.post(
+                "/api/v1/benchmarks/b1/revisions/1/validation-verdicts",
+                headers=self.headers,
+                json={
+                    "validator_model": "cli:claude",
+                    "verdicts": [
+                        {"call_id": "v1", "supported": True, "answerable_from_evidence": True, "needs_outside_context": False},
+                        {"call_id": "v0001", "supported": True, "answerable_from_evidence": True, "needs_outside_context": False},
+                    ],
+                },
+            )
+            self.assertEqual(alias_dup.status_code, 400)
+
     def test_generation_and_validation_endpoints_return_tasks_and_persist_results(self) -> None:
         doc_id = uuid.uuid4()
         fake_gen_tasks = {
