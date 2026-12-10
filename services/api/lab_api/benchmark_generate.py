@@ -17,7 +17,7 @@ from __future__ import annotations
 
 import re
 import uuid
-from typing import Optional
+from typing import Any, Optional
 
 import psycopg
 from fastapi import APIRouter, Depends, Request
@@ -26,10 +26,18 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 
 from .documents import ApiError, _run_blocking, get_authenticated_actor, get_db, resolve_project_id
 from .benchmark_build import BENCHMARK_RESOURCE_TYPE, LOGICAL_ID_PATTERN, MAX_BODY_BYTES, READ_ACTION, _authorize, _find
+from .cli_generation import (
+    get_generation_tasks,
+    get_validation_tasks,
+    submit_generated_questions,
+    submit_validation_verdicts,
+)
 from .generate_questions import confusable_target, cross_page_target, general_target
 from lab_db.generation import GenerateJobActive, GenerationError, MAX_OUTPUT_TOKENS, benchmark_budget, enqueue_generate_job
 from lab_db.repo import NotFound, PermissionDenied
 from . import run_estimate as est
+
+MAX_CLI_BATCH_BYTES = 4 * 1024 * 1024
 
 router = APIRouter()
 BUILD_ACTION = "build_edit_freeze"
@@ -266,3 +274,234 @@ router.add_api_route("/api/v1/benchmarks/{logical_id}/revisions/{revision}/estim
                      name="estimate_run_cost_v1")
 router.add_api_route("/api/v1/benchmarks/{logical_id}/revisions/{revision}/generate", progress_handler, methods=["GET"],
                      name="get_generation_progress_v1")
+
+
+class GeneratedReplyItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    call_id: str = Field(min_length=3, max_length=64)
+    reply: Optional[dict[str, Any]] = None
+    reply_text: Optional[str] = Field(default=None, max_length=65536)
+
+
+class SubmitGeneratedQuestionsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    generator_model: str = Field(default="cli:agent", min_length=1, max_length=128)
+    question_count: Optional[int] = Field(default=None, ge=1, le=1000)
+    replies: list[GeneratedReplyItemRequest]
+
+
+class ValidationVerdictItemRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    call_id: str = Field(min_length=2, max_length=32)
+    supported: Optional[bool] = None
+    answerable_from_evidence: Optional[bool] = None
+    needs_outside_context: Optional[bool] = None
+    verdict_text: Optional[str] = Field(default=None, max_length=16384)
+
+
+class SubmitValidationVerdictsRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    validator_model: str = Field(default="cli:agent", min_length=1, max_length=128)
+    verdicts: list[ValidationVerdictItemRequest]
+
+
+def _get_generation_tasks_op(
+    conn: psycopg.Connection,
+    actor_id: uuid.UUID,
+    project_id: uuid.UUID,
+    logical_id: str,
+    revision: int,
+    question_count: Optional[int],
+) -> dict:
+    missing = ApiError(404, "not_found", "benchmark revision not found")
+    _authorize(conn, project_id, actor_id, BUILD_ACTION, missing)
+    benchmark_id, _, status, page_count = _find(conn, project_id, logical_id, revision)
+    return get_generation_tasks(
+        conn, project_id, benchmark_id, status, page_count, logical_id, revision, question_count=question_count
+    )
+
+
+def _submit_generated_questions_op(
+    conn: psycopg.Connection,
+    actor_id: uuid.UUID,
+    project_id: uuid.UUID,
+    logical_id: str,
+    revision: int,
+    body: SubmitGeneratedQuestionsRequest,
+) -> dict:
+    missing = ApiError(404, "not_found", "benchmark revision not found")
+    _authorize(conn, project_id, actor_id, BUILD_ACTION, missing)
+    benchmark_id, _, _, page_count = _find(conn, project_id, logical_id, revision)
+    try:
+        return submit_generated_questions(
+            conn,
+            project_id,
+            benchmark_id,
+            page_count,
+            logical_id,
+            revision,
+            actor_id,
+            generator_model=body.generator_model,
+            replies=[r.model_dump() for r in body.replies],
+            question_count=body.question_count,
+        )
+    except NotFound:
+        raise missing from None
+
+
+def _get_validation_tasks_op(
+    conn: psycopg.Connection,
+    actor_id: uuid.UUID,
+    project_id: uuid.UUID,
+    logical_id: str,
+    revision: int,
+) -> dict:
+    missing = ApiError(404, "not_found", "benchmark revision not found")
+    _authorize(conn, project_id, actor_id, BUILD_ACTION, missing)
+    benchmark_id, _, status, _ = _find(conn, project_id, logical_id, revision)
+    return get_validation_tasks(conn, project_id, benchmark_id, status, logical_id, revision, actor_id)
+
+
+def _submit_validation_verdicts_op(
+    conn: psycopg.Connection,
+    actor_id: uuid.UUID,
+    project_id: uuid.UUID,
+    logical_id: str,
+    revision: int,
+    body: SubmitValidationVerdictsRequest,
+) -> dict:
+    missing = ApiError(404, "not_found", "benchmark revision not found")
+    _authorize(conn, project_id, actor_id, BUILD_ACTION, missing)
+    benchmark_id, _, _, _ = _find(conn, project_id, logical_id, revision)
+    try:
+        return submit_validation_verdicts(
+            conn,
+            project_id,
+            benchmark_id,
+            logical_id,
+            revision,
+            actor_id,
+            validator_model=body.validator_model,
+            verdicts=[v.model_dump() for v in body.verdicts],
+        )
+    except NotFound:
+        raise missing from None
+
+
+async def generation_tasks_handler(
+    logical_id: str,
+    revision: int,
+    request: Request,
+    conn: psycopg.Connection = Depends(get_db),
+    actor_id: uuid.UUID = Depends(get_authenticated_actor),
+) -> JSONResponse:
+    project_id = resolve_project_id(request)
+    raw_count = request.query_params.get("question_count")
+    if raw_count is not None and (not raw_count.isascii() or not raw_count.isdigit() or not 1 <= int(raw_count) <= 1000):
+        raise ApiError(400, "bad_request", "question_count must be an integer 1..1000")
+    content = await _run_blocking(
+        request,
+        "meta",
+        _get_generation_tasks_op,
+        conn,
+        actor_id,
+        project_id,
+        logical_id,
+        revision,
+        int(raw_count) if raw_count is not None else None,
+    )
+    return JSONResponse(status_code=200, content=content)
+
+
+async def submit_generated_questions_handler(
+    logical_id: str,
+    revision: int,
+    request: Request,
+    conn: psycopg.Connection = Depends(get_db),
+    actor_id: uuid.UUID = Depends(get_authenticated_actor),
+) -> JSONResponse:
+    project_id = resolve_project_id(request)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_CLI_BATCH_BYTES:
+        raise ApiError(413, "payload_too_large", "request body is too large")
+    raw = await request.body()
+    if len(raw) > MAX_CLI_BATCH_BYTES:
+        raise ApiError(413, "payload_too_large", "request body is too large")
+    try:
+        body = SubmitGeneratedQuestionsRequest.model_validate_json(raw)
+    except ValidationError:
+        raise ApiError(400, "bad_request", "invalid request body") from None
+    content = await _run_blocking(
+        request, "meta", _submit_generated_questions_op, conn, actor_id, project_id, logical_id, revision, body
+    )
+    return JSONResponse(status_code=201, content=content)
+
+
+async def validation_tasks_handler(
+    logical_id: str,
+    revision: int,
+    request: Request,
+    conn: psycopg.Connection = Depends(get_db),
+    actor_id: uuid.UUID = Depends(get_authenticated_actor),
+) -> JSONResponse:
+    project_id = resolve_project_id(request)
+    content = await _run_blocking(
+        request, "meta", _get_validation_tasks_op, conn, actor_id, project_id, logical_id, revision
+    )
+    return JSONResponse(status_code=200, content=content)
+
+
+async def submit_validation_verdicts_handler(
+    logical_id: str,
+    revision: int,
+    request: Request,
+    conn: psycopg.Connection = Depends(get_db),
+    actor_id: uuid.UUID = Depends(get_authenticated_actor),
+) -> JSONResponse:
+    project_id = resolve_project_id(request)
+    declared = request.headers.get("content-length")
+    if declared and declared.isdigit() and int(declared) > MAX_CLI_BATCH_BYTES:
+        raise ApiError(413, "payload_too_large", "request body is too large")
+    raw = await request.body()
+    if len(raw) > MAX_CLI_BATCH_BYTES:
+        raise ApiError(413, "payload_too_large", "request body is too large")
+    try:
+        body = SubmitValidationVerdictsRequest.model_validate_json(raw)
+    except ValidationError:
+        raise ApiError(400, "bad_request", "invalid request body") from None
+    content = await _run_blocking(
+        request, "meta", _submit_validation_verdicts_op, conn, actor_id, project_id, logical_id, revision, body
+    )
+    return JSONResponse(status_code=201, content=content)
+
+
+router.add_api_route(
+    "/api/v1/benchmarks/{logical_id}/revisions/{revision}/generation-tasks",
+    generation_tasks_handler,
+    methods=["GET"],
+    name="get_generation_tasks_v1",
+)
+router.add_api_route(
+    "/api/v1/benchmarks/{logical_id}/revisions/{revision}/generated-questions",
+    submit_generated_questions_handler,
+    methods=["POST"],
+    name="submit_generated_questions_v1",
+    status_code=201,
+)
+router.add_api_route(
+    "/api/v1/benchmarks/{logical_id}/revisions/{revision}/validation-tasks",
+    validation_tasks_handler,
+    methods=["GET"],
+    name="get_validation_tasks_v1",
+)
+router.add_api_route(
+    "/api/v1/benchmarks/{logical_id}/revisions/{revision}/validation-verdicts",
+    submit_validation_verdicts_handler,
+    methods=["POST"],
+    name="submit_validation_verdicts_v1",
+    status_code=201,
+)

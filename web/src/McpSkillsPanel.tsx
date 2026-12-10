@@ -711,7 +711,7 @@ export function McpSkillsPanel({
       <h2 className="page-title">Skills over MCP 控制中心</h2>
       <p className="muted">
         系統已將「出題流水線」與「作答解析評分」封裝為標準 Skills over MCP（<code>POST /api/v1/mcp</code> 與 <code>scripts/mcp-server.sh</code>）。
-        只需在此頁面一鍵安裝 MCP 至本地 CLI（Claude Code / Codex / AGY），上傳檔案即可自動呼叫 CLI 執行並產出評分報表。
+        只需在此頁面一鍵安裝 MCP 至本地 CLI（Claude Code / Codex / AGY），上傳檔案即可自動由本地 CLI 免後端 API Key 直接完成出題、驗證、Judge 與評分報表。
       </p>
 
       {/* Section 1: Auth + Local CLI Detection & One-Click MCP Install */}

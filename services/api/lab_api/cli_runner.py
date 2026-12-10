@@ -253,10 +253,14 @@ def _build_skill_prompt(req: StartCliRunRequest, project_id: uuid.UUID) -> str:
     if req.workflow == "question_gen":
         return (
             common
-            + f"Workflow: Question Generation (`doc-eval-question-gen`). Call lab_get_skill(skill_id='doc-eval-question-gen'), "
-            f"check lab_get_workspace, ensure the document is parsed (lab_parse_document + lab_get_job), plan benchmark "
-            f"(lab_create_benchmark/lab_plan_benchmark), estimate cost (lab_estimate_run), generate {req.question_count} "
-            f"questions (lab_generate_questions), validate (lab_validate_questions), and freeze/export participant-safe questions.\n"
+            + f"Workflow: CLI-Native Question Generation (`doc-eval-question-gen`, ZERO backend LAB_GEN_API_KEY required). "
+            f"Call lab_get_skill(skill_id='doc-eval-question-gen'), check lab_get_workspace, ensure the PDF is parsed "
+            f"(lab_parse_document + lab_get_job), create & plan benchmark (lab_create_benchmark + lab_plan_benchmark), "
+            f"then WITHOUT LAB_GEN_API_KEY execute CLI-native generation & validation for ~{req.question_count} questions: "
+            f"lab_get_generation_tasks -> generate faithful JSON replies strictly grounded in shown units -> "
+            f"lab_submit_generated_questions(generator_model='cli:{req.cli}') -> lab_get_validation_tasks -> "
+            f"lab_submit_validation_verdicts(validator_model='cli:{req.cli}') -> exclude failing questions if any -> "
+            f"lab_freeze_benchmark -> lab_export_questions.\n"
             + notes_line
         )
     if req.workflow == "answer_score":
@@ -272,10 +276,13 @@ def _build_skill_prompt(req: StartCliRunRequest, project_id: uuid.UUID) -> str:
         )
     return (
         common
-        + f"Workflow: End-to-End Pipeline (`doc-eval-question-gen` then CLI-native `doc-eval-answer-score`). "
-        f"First read and execute `doc-eval-question-gen` ({req.question_count} questions -> validate -> freeze), then read and execute "
-        f"`doc-eval-answer-score` (method_name={req.method_name!r} -> lab_get_judge_tasks -> CLI-native lab_submit_judge_verdicts(judge_model='cli:{req.cli}') "
-        f"with ZERO backend API key required -> lab_get_run_results) and report all IDs and per-metric scores.\n"
+        + f"Workflow: End-to-End Zero-API-Key CLI Pipeline (`doc-eval-question-gen` then `doc-eval-answer-score`). "
+        f"Neither question generation, validation, answering, nor judging requires LAB_GEN_API_KEY: "
+        f"First execute CLI-native `doc-eval-question-gen` ({req.question_count} questions: lab_get_generation_tasks -> "
+        f"lab_submit_generated_questions(generator_model='cli:{req.cli}') -> lab_get_validation_tasks -> "
+        f"lab_submit_validation_verdicts(validator_model='cli:{req.cli}') -> lab_freeze_benchmark), then execute "
+        f"CLI-native `doc-eval-answer-score` (lab_export_questions -> answer & lab_submit_answers(method_name={req.method_name!r}) -> "
+        f"lab_get_judge_tasks -> lab_submit_judge_verdicts(judge_model='cli:{req.cli}') -> lab_get_run_results) and report all IDs and per-metric scores.\n"
         + notes_line
     )
 

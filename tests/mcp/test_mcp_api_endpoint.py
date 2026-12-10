@@ -216,6 +216,55 @@ class McpHttpEndpointTests(unittest.TestCase):
             self.assertEqual(sub_res.json()["result"]["structuredContent"]["judge_model"], "cli:codex")
             self.assertEqual(mock_submit.call_args.args[5].judge_model, "cli:codex")
 
+        # 5) Zero-API-key CLI-native generation & validation tools
+        with patch(
+            "lab_api.benchmark_generate._get_generation_tasks_op",
+            return_value={"benchmark_status": "planning", "task_count": 2, "tasks": [{"call_id": "g0000-p1"}]},
+        ):
+            gt_res = self._rpc("tools/call", {"name": "lab_get_generation_tasks", "arguments": {"logical_id": "bench-1", "question_count": 2}})
+            self.assertEqual(gt_res.status_code, 200)
+            self.assertFalse(gt_res.json()["result"]["isError"], gt_res.text)
+            self.assertEqual(gt_res.json()["result"]["structuredContent"]["task_count"], 2)
+
+        with patch(
+            "lab_api.benchmark_generate._submit_generated_questions_op",
+            return_value={"generator_model": "cli:claude", "written": 2, "total_questions": 2, "benchmark_status": "validating"},
+        ):
+            sg_res = self._rpc(
+                "tools/call",
+                {
+                    "name": "lab_submit_generated_questions",
+                    "arguments": {"logical_id": "bench-1", "generator_model": "cli:claude", "replies": [{"call_id": "g0000-p1", "reply": {"question": "Q", "reference_answer": "A", "facts": ["F"]}}]},
+                },
+            )
+            self.assertEqual(sg_res.status_code, 200)
+            self.assertFalse(sg_res.json()["result"]["isError"], sg_res.text)
+            self.assertEqual(sg_res.json()["result"]["structuredContent"]["written"], 2)
+
+        with patch(
+            "lab_api.benchmark_generate._get_validation_tasks_op",
+            return_value={"benchmark_status": "validating", "task_count": 2, "tasks": [{"call_id": "v0001"}]},
+        ):
+            vt_res = self._rpc("tools/call", {"name": "lab_get_validation_tasks", "arguments": {"logical_id": "bench-1"}})
+            self.assertEqual(vt_res.status_code, 200)
+            self.assertFalse(vt_res.json()["result"]["isError"], vt_res.text)
+            self.assertEqual(vt_res.json()["result"]["structuredContent"]["task_count"], 2)
+
+        with patch(
+            "lab_api.benchmark_generate._submit_validation_verdicts_op",
+            return_value={"validator_model": "cli:claude", "counts": {"pass": 2, "fail": 0, "needs_review": 0}},
+        ):
+            sv_res = self._rpc(
+                "tools/call",
+                {
+                    "name": "lab_submit_validation_verdicts",
+                    "arguments": {"logical_id": "bench-1", "validator_model": "cli:claude", "verdicts": [{"call_id": "v0001", "supported": True, "answerable_from_evidence": True, "needs_outside_context": False}]},
+                },
+            )
+            self.assertEqual(sv_res.status_code, 200)
+            self.assertFalse(sv_res.json()["result"]["isError"], sv_res.text)
+            self.assertEqual(sv_res.json()["result"]["structuredContent"]["counts"]["pass"], 2)
+
     def test_token_never_leaks_on_downstream_error(self) -> None:
         with patch(
             "lab_api.workspace._workspace",
