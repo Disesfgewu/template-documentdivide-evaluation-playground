@@ -17,6 +17,16 @@ SERVER_INFO = {
     "name": "document-eval-playground-mcp",
     "version": "0.1.0",
 }
+GOLD_FREE_TOOL_NAMES: frozenset[str] = frozenset({
+    "lab_export_questions",
+    "lab_get_submission_format",
+    "lab_submit_answers",
+    "lab_run_baseline",
+    "lab_get_skill",
+    "lab_list_skills",
+    "lab_get_workspace",
+    "lab_health_status",
+})
 
 
 def is_allowed_origin(
@@ -95,10 +105,18 @@ class McpServer:
         self,
         client: Optional[LabApiClient] = None,
         skills: Optional[SkillRegistry] = None,
+        allowed_tools: Optional[set[str] | frozenset[str]] = None,
     ) -> None:
         self.client = client or LabApiClient()
         self.skills = skills or SkillRegistry()
-        self.tools = build_tool_registry()
+        all_tools = build_tool_registry()
+        if allowed_tools is not None:
+            allow = frozenset(allowed_tools)
+            self.tools = {name: spec for name, spec in all_tools.items() if name in allow}
+        elif os.environ.get("LAB_MCP_TOOL_PROFILE", "").strip().lower() == "gold_free":
+            self.tools = {name: spec for name, spec in all_tools.items() if name in GOLD_FREE_TOOL_NAMES}
+        else:
+            self.tools = all_tools
 
     def _tool_result(self, payload: dict[str, Any], *, is_error: bool = False) -> dict[str, Any]:
         return {

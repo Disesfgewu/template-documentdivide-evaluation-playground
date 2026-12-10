@@ -16,7 +16,7 @@ for _sub in (_REPO_ROOT, _REPO_ROOT / "services" / "mcp"):
         sys.path.insert(0, str(_sub))
 
 from lab_mcp.client import LabApiClient, LabApiClientError, redact_secrets, redact_value
-from lab_mcp.protocol import MCP_PROTOCOL_VERSION, McpServer, is_allowed_origin
+from lab_mcp.protocol import GOLD_FREE_TOOL_NAMES, MCP_PROTOCOL_VERSION, McpServer, is_allowed_origin
 from lab_mcp.server import run_stdio_stream
 from lab_mcp.skills_registry import SkillRegistry, parse_frontmatter
 from lab_mcp.tools import _serialize_answers_to_jsonl
@@ -244,3 +244,22 @@ class ProtocolAndStdioTests(unittest.IsolatedAsyncioTestCase):
         secret = "lab_act_11111111-1111-1111-1111-111111111111_" + "e" * 64
         redacted = redact_value({"nested": [{"hint": f"Bearer {secret}"}], "code": secret}, secret)
         self.assertNotIn(secret, json.dumps(redacted))
+
+    async def test_gold_free_tool_profile_filters_tools_list_and_blocks_gold_calls(self) -> None:
+        with patch.dict(os.environ, {"LAB_MCP_TOOL_PROFILE": "gold_free"}):
+            gf_server = McpServer(client=LabApiClient(base_url="http://127.0.0.1:8000", token="tok"))
+        listed = await gf_server.handle_request({"jsonrpc": "2.0", "id": 1, "method": "tools/list"})
+        assert listed is not None
+        names = {t["name"] for t in listed["result"]["tools"]}
+        self.assertEqual(names, set(GOLD_FREE_TOOL_NAMES))
+        self.assertNotIn("lab_get_judge_tasks", names)
+        self.assertNotIn("lab_get_generation_tasks", names)
+        self.assertNotIn("lab_freeze_benchmark", names)
+
+        for blocked in ("lab_get_judge_tasks", "lab_get_generation_tasks", "lab_freeze_benchmark"):
+            resp = await gf_server.handle_request(
+                {"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": blocked, "arguments": {}}}
+            )
+            assert resp is not None
+            self.assertEqual(resp["error"]["code"], -32602)
+            self.assertIn("Unknown tool", resp["error"]["message"])

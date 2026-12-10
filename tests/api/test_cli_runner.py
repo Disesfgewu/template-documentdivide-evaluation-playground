@@ -22,7 +22,7 @@ from fastapi.testclient import TestClient
 
 from lab_api.auth import get_signing_secret, issue_actor_token
 from lab_api.config import load_settings
-from lab_api.documents import get_db, get_store
+from lab_api.documents import ApiError, get_db, get_store
 from lab_api.main import create_app
 from lab_db.repo import Decision, PermissionDenied
 
@@ -142,6 +142,11 @@ class CliRunnerApiTests(unittest.TestCase):
         self.assertNotIn(self.token, " ".join(called_args))
         self.assertNotIn("${LAB_API_TOKEN}", " ".join(called_args))
         self.assertNotIn("${LAB_PROJECT_ID}", " ".join(called_args))
+        # Confirm CODEX_HOME was propagated to both install and probe subprocess calls
+        install_env = mock_run.call_args_list[0].kwargs["env"]
+        probe_env = mock_run.call_args_list[1].kwargs["env"]
+        self.assertEqual(install_env["CODEX_HOME"], str(self.codex_home))
+        self.assertEqual(probe_env["CODEX_HOME"], str(self.codex_home))
         # Confirm config.toml contains env_vars passthrough list
         cfg = tomllib.loads((self.codex_home / "config.toml").read_text(encoding="utf-8"))
         self.assertEqual(
@@ -551,11 +556,55 @@ class CliRunnerApiTests(unittest.TestCase):
         self.assertIn("mcp__document-eval-playground__*", judge_cmd)
         allowed_ans = ans_cmd[ans_cmd.index("--allowedTools") + 1]
         self.assertEqual(allowed_ans, cli_runner._GOLD_FREE_CLAUDE_TOOLS)
+        self.assertIn("--disallowedTools", ans_cmd)
         self.assertNotIn("lab_get_judge_tasks", allowed_ans)
         self.assertNotIn("lab_get_generation_tasks", allowed_ans)
         self.assertNotIn("lab_freeze_benchmark", allowed_ans)
         self.assertIn("lab_export_questions", allowed_ans)
         self.assertIn("lab_submit_answers", allowed_ans)
+
+        # Codex answer stage enforces --ephemeral, --ignore-user-config, -C work_dir, enabled_tools & gold_free profile
+        gf_dir = self.tmp_dir / "gf-empty"
+        gf_dir.mkdir(exist_ok=True)
+        gf_mcp_cfg = cli_runner._write_gold_free_mcp_config(gf_dir, "http://127.0.0.1:8000")
+        gf_cfg_text = gf_mcp_cfg.read_text(encoding="utf-8")
+        self.assertIn('"LAB_MCP_TOOL_PROFILE": "gold_free"', gf_cfg_text)
+        self.assertIn("${LAB_API_TOKEN}", gf_cfg_text)
+        self.assertNotIn(self.token, gf_cfg_text)
+
+        req_codex = cli_runner.StartCliRunRequest(cli="codex", workflow="full_pipeline", logical_id="b1", revision=1)
+        stages_codex = cli_runner._build_stage_commands(
+            req_codex, "/usr/bin/codex", self.project_id, "http://127.0.0.1:8000", work_dir=gf_dir, mcp_config_path=gf_mcp_cfg
+        )
+        self.assertEqual([name for name, _ in stages_codex], ["question_gen", "answer", "judge"])
+        codex_ans = stages_codex[1][1]
+        self.assertIn("--ephemeral", codex_ans)
+        self.assertIn("--ignore-user-config", codex_ans)
+        self.assertIn("--skip-git-repo-check", codex_ans)
+        self.assertEqual(codex_ans[codex_ans.index("-C") + 1], str(gf_dir))
+        codex_joined = " ".join(codex_ans)
+        self.assertIn('mcp_servers.document_eval_playground.env.LAB_MCP_TOOL_PROFILE="gold_free"', codex_joined)
+        self.assertIn("mcp_servers.document_eval_playground.enabled_tools=", codex_joined)
+        self.assertIn('shell_environment_policy.inherit="core"', codex_joined)
+
+        # AGY fails closed (409 gold_isolation_unsupported) for automated answering workflows, while allowing question_gen/judge
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner.shutil.which", return_value="/usr/bin/agy"),
+        ):
+            for blocked_wf in ("full_pipeline", "answer_score"):
+                r_agy = self.client.post(
+                    "/api/v1/cli-runner/runs",
+                    headers=self.headers,
+                    json={"cli": "agy", "workflow": blocked_wf, "logical_id": "b1"},
+                )
+                self.assertEqual(r_agy.status_code, 409, r_agy.text)
+                self.assertEqual(r_agy.json()["error"]["code"], "gold_isolation_unsupported")
+
+            req_agy_judge = cli_runner.StartCliRunRequest(cli="agy", workflow="answer_score", logical_id="b1", run_id=uuid.uuid4())
+            self.assertEqual([n for n, _ in cli_runner._build_stage_commands(req_agy_judge, "/usr/bin/agy", self.project_id, "http://127.0.0.1:8000")], ["judge"])
+            req_agy_qgen = cli_runner.StartCliRunRequest(cli="agy", workflow="question_gen", logical_id="b1")
+            self.assertEqual([n for n, _ in cli_runner._build_stage_commands(req_agy_qgen, "/usr/bin/agy", self.project_id, "http://127.0.0.1:8000")], ["question_gen"])
 
         req_ans = cli_runner.StartCliRunRequest(cli="claude", workflow="answer_score", logical_id="b1", revision=1)
         stages_ans = cli_runner._build_stage_commands(req_ans, "/usr/bin/claude", self.project_id, "http://127.0.0.1:8000")
@@ -699,6 +748,80 @@ class CliRunnerApiTests(unittest.TestCase):
         for sid in stale_jobs:
             self.assertEqual(stale_statuses[sid]["status"], "failed")
             self.assertEqual(stale_statuses[sid]["summary"], "interrupted by server restart")
+
+    def test_shared_state_fails_closed_on_corrupt_or_unwritable_storage(self) -> None:
+        from lab_api import cli_runner
+
+        state_file = cli_runner._resolve_state_file(self.state_dir)
+        corrupt_payload = "{not valid json"
+        state_file.write_text(corrupt_payload, encoding="utf-8")
+        with self.assertRaises(ApiError) as ctx_corrupt:
+            cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
+        self.assertEqual(ctx_corrupt.exception.status_code, 503)
+        self.assertEqual(ctx_corrupt.exception.code, "cli_runner_state_corrupt")
+        self.assertEqual(state_file.read_text(encoding="utf-8"), corrupt_payload)
+
+        state_file.write_text("[1, 2, 3]", encoding="utf-8")
+        with self.assertRaises(ApiError) as ctx_schema:
+            cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
+        self.assertEqual(ctx_schema.exception.code, "cli_runner_state_corrupt")
+
+        with patch("lab_api.cli_runner.open", side_effect=OSError("disk full")):
+            with self.assertRaises(ApiError) as ctx_io:
+                cli_runner._with_shared_state(lambda jobs: dict(jobs), write=True, state_dir=self.state_dir)
+        self.assertEqual(ctx_io.exception.status_code, 503)
+        self.assertEqual(ctx_io.exception.code, "cli_runner_state_unavailable")
+        state_file.unlink(missing_ok=True)
+
+    def test_reconcile_stale_jobs_terminates_orphaned_child_pgid(self) -> None:
+        from lab_api import cli_runner
+
+        cli_runner.reset_runs_state(self.state_dir)
+        sid = str(uuid.uuid4())
+        orphan_pgid = 424242
+        orphan_job = {
+            "job_id": sid,
+            "project_id": str(self.project_id),
+            "cli": "codex",
+            "workflow": "question_gen",
+            "logical_id": "orphan-1",
+            "revision": 1,
+            "status": "running",
+            "cancel_requested": False,
+            "owner_pid": 99999998,
+            "owner_worker_id": "dead-worker-1",
+            "child_pgid": orphan_pgid,
+            "exit_code": None,
+            "started_epoch": time.time() - 10.0,
+            "finished_epoch": None,
+            "started_at": "2026-12-09T00:00:00Z",
+            "output_tail": [],
+            "summary": "running",
+        }
+        cli_runner._with_shared_state(lambda jobs: jobs.update({sid: dict(orphan_job)}), write=True, state_dir=self.state_dir)
+
+        # If orphaned process group refuses to die, slot remains active
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner._is_pid_alive", return_value=False),
+            patch("lab_api.cli_runner._terminate_pgid", return_value=False) as mock_term_fail,
+        ):
+            still_running = cli_runner._do_list_runs(self.mock_conn, self.actor_id, self.project_id, state_dir=self.state_dir)
+        mock_term_fail.assert_called_once_with(orphan_pgid)
+        self.assertEqual(still_running["items"][0]["status"], "running")
+
+        # Once terminated, child_pgid is cleared and job transitions to failed
+        with (
+            patch("lab_api.cli_runner.authorize", return_value=Decision(role="owner", condition=None)),
+            patch("lab_api.cli_runner._is_pid_alive", return_value=False),
+            patch("lab_api.cli_runner._terminate_pgid", return_value=True) as mock_term_ok,
+        ):
+            reconciled = cli_runner._do_list_runs(self.mock_conn, self.actor_id, self.project_id, state_dir=self.state_dir)
+        mock_term_ok.assert_called_once_with(orphan_pgid)
+        self.assertEqual(reconciled["items"][0]["status"], "failed")
+        self.assertEqual(reconciled["items"][0]["summary"], "interrupted by server restart")
+        raw_saved = cli_runner._with_shared_state(lambda jobs: dict(jobs), write=False, state_dir=self.state_dir)
+        self.assertIsNone(raw_saved[sid]["child_pgid"])
 
 
 if __name__ == "__main__":

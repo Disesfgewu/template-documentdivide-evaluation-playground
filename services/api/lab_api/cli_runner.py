@@ -19,6 +19,7 @@ import selectors
 import shutil
 import signal
 import subprocess
+import tempfile
 import threading
 import time
 import tomllib
@@ -93,21 +94,25 @@ _CLI_ENV_ALLOWLIST = (
     "http_proxy",
     "https_proxy",
     "no_proxy",
+    "CODEX_HOME",
 )
 
 _RUNS_LOCK = threading.Lock()
 _RUNS: dict[str, dict[str, Any]] = {}
 _ACTIVE_PROCS: dict[str, subprocess.Popen[bytes]] = {}
 _WORKER_ID = f"{os.getpid()}-{uuid.uuid4().hex[:8]}"
-_GOLD_FREE_CLAUDE_TOOLS = ",".join([
-    "mcp__document-eval-playground__lab_export_questions",
-    "mcp__document-eval-playground__lab_get_submission_format",
-    "mcp__document-eval-playground__lab_submit_answers",
-    "mcp__document-eval-playground__lab_run_baseline",
-    "mcp__document-eval-playground__lab_get_skill",
-    "mcp__document-eval-playground__lab_list_skills",
-    "mcp__document-eval-playground__lab_get_workspace",
-])
+_GOLD_FREE_TOOL_LIST = (
+    "lab_export_questions",
+    "lab_get_skill",
+    "lab_get_submission_format",
+    "lab_get_workspace",
+    "lab_health_status",
+    "lab_list_skills",
+    "lab_run_baseline",
+    "lab_submit_answers",
+)
+_GOLD_FREE_CLAUDE_TOOLS = ",".join(f"mcp__document-eval-playground__{t}" for t in _GOLD_FREE_TOOL_LIST)
+_GOLD_FREE_CLAUDE_DISALLOWED_TOOLS = "Bash,Edit,Write,Read,Glob,Grep,WebFetch,WebSearch,NotebookEdit,Agent"
 
 
 def _resolve_state_file(state_dir: Path | None = None) -> Path:
@@ -139,6 +144,11 @@ def _reconcile_stale_jobs(jobs: dict[str, dict[str, Any]]) -> bool:
         owner_worker = job.get("owner_worker_id")
         owner_pid = job.get("owner_pid")
         if owner_worker and owner_worker != _WORKER_ID and not _is_pid_alive(owner_pid):
+            child_pgid = job.get("child_pgid")
+            if isinstance(child_pgid, int) and child_pgid > 0:
+                if not _terminate_pgid(child_pgid):
+                    continue
+                job["child_pgid"] = None
             job["status"] = "failed"
             job["summary"] = "interrupted by server restart"
             job["finished_epoch"] = now_epoch
@@ -153,7 +163,7 @@ def _with_shared_state(
     write: bool = True,
     state_dir: Path | None = None,
 ) -> Any:
-    """Read or update durable multi-worker CLI job state guarded by fcntl.flock + atomic replace."""
+    """Read or update durable multi-worker CLI job state guarded by fcntl.flock + atomic replace (fail-closed)."""
     state_file = _resolve_state_file(state_dir)
     try:
         state_file.parent.mkdir(parents=True, exist_ok=True)
@@ -165,23 +175,34 @@ def _with_shared_state(
                 if state_file.exists():
                     try:
                         loaded = json.loads(state_file.read_text(encoding="utf-8"))
-                        if isinstance(loaded, dict):
-                            jobs = loaded
-                    except Exception:
-                        jobs = {}
+                    except (ValueError, UnicodeDecodeError) as exc:
+                        raise ApiError(
+                            503,
+                            "cli_runner_state_corrupt",
+                            "CLI runner shared state file is malformed; refusing to overwrite",
+                        ) from exc
+                    if not isinstance(loaded, dict):
+                        raise ApiError(
+                            503,
+                            "cli_runner_state_corrupt",
+                            "CLI runner shared state file has invalid schema; refusing to overwrite",
+                        )
+                    jobs = loaded
                 reconciled = _reconcile_stale_jobs(jobs)
                 result = mutator(jobs)
                 if write or reconciled:
-                    tmp_path = state_file.with_name(f".{state_file.name}.{os.getpid()}.tmp")
+                    tmp_path = state_file.with_name(f".{state_file.name}.{os.getpid()}.{threading.get_ident()}.tmp")
                     tmp_path.write_text(json.dumps(jobs, ensure_ascii=False), encoding="utf-8")
                     os.replace(tmp_path, state_file)
                 return result
             finally:
                 fcntl.flock(lf.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        with _RUNS_LOCK:
-            _reconcile_stale_jobs(_RUNS)
-            return mutator(_RUNS)
+    except OSError as exc:
+        raise ApiError(
+            503,
+            "cli_runner_state_unavailable",
+            "CLI runner shared state storage is unavailable",
+        ) from exc
 
 
 def reset_runs_state(state_dir: Path | None = None) -> None:
@@ -271,9 +292,9 @@ def _probe_version(binary_path: str) -> Optional[str]:
         return None
 
 
-def _probe_mcp_registered(cli_name: str, binary_path: str) -> bool:
+def _probe_mcp_registered(cli_name: str, binary_path: str, env: dict[str, str] | None = None) -> bool:
     try:
-        cp = subprocess.run([binary_path, "mcp", "list"], env=_build_base_env(), capture_output=True, text=True, timeout=8, check=False)
+        cp = subprocess.run([binary_path, "mcp", "list"], env=(env or _build_base_env()), capture_output=True, text=True, timeout=8, check=False)
         out = (cp.stdout or "") + "\n" + (cp.stderr or "")
         return MCP_SERVER_NAME in out or ("document-eval-playground" in out)
     except Exception:
@@ -450,10 +471,53 @@ def _build_skill_prompt(req: StartCliRunRequest, project_id: uuid.UUID) -> str:
     return _build_question_gen_prompt(req, project_id)
 
 
-def _build_run_command(cli_name: str, binary_path: str, prompt: str, api_url: str, *, gold_free: bool = False) -> list[str]:
+def _write_gold_free_mcp_config(work_dir: Path, api_url: str) -> Path:
+    """Create a temporary MCP config restricting the MCP server to gold-free tools without writing secrets."""
+    cfg_path = work_dir / "mcp.json"
+    payload = {
+        "mcpServers": {
+            "document-eval-playground": {
+                "command": str(MCP_SERVER_SCRIPT),
+                "args": [],
+                "env": {
+                    "LAB_API_URL": api_url,
+                    "LAB_API_TOKEN": "${LAB_API_TOKEN}",
+                    "LAB_PROJECT_ID": "${LAB_PROJECT_ID}",
+                    "LAB_MCP_TOOL_PROFILE": "gold_free",
+                },
+            }
+        }
+    }
+    cfg_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    return cfg_path
+
+
+def _build_run_command(
+    cli_name: str,
+    binary_path: str,
+    prompt: str,
+    api_url: str,
+    *,
+    gold_free: bool = False,
+    work_dir: Path | None = None,
+    mcp_config_path: Path | None = None,
+) -> list[str]:
     script_str = str(MCP_SERVER_SCRIPT)
     if cli_name == "claude":
-        allowed = _GOLD_FREE_CLAUDE_TOOLS if gold_free else "mcp__document-eval-playground__*"
+        if gold_free:
+            return [
+                binary_path,
+                "-p",
+                "--mcp-config",
+                str(mcp_config_path or MCP_CONFIG_PATH),
+                "--strict-mcp-config",
+                "--allowedTools",
+                _GOLD_FREE_CLAUDE_TOOLS,
+                "--disallowedTools",
+                _GOLD_FREE_CLAUDE_DISALLOWED_TOOLS,
+                "--",
+                prompt,
+            ]
         return [
             binary_path,
             "-p",
@@ -461,11 +525,36 @@ def _build_run_command(cli_name: str, binary_path: str, prompt: str, api_url: st
             str(MCP_CONFIG_PATH),
             "--strict-mcp-config",
             "--allowedTools",
-            allowed,
+            "mcp__document-eval-playground__*",
             "--",
             prompt,
         ]
     if cli_name == "codex":
+        if gold_free:
+            return [
+                binary_path,
+                "exec",
+                "--sandbox",
+                "read-only",
+                "--ephemeral",
+                "--ignore-user-config",
+                "--skip-git-repo-check",
+                "-C",
+                str(work_dir or REPO_ROOT),
+                "-c",
+                f'mcp_servers.{MCP_SERVER_NAME}.command="{script_str}"',
+                "-c",
+                f'mcp_servers.{MCP_SERVER_NAME}.env.LAB_API_URL="{api_url}"',
+                "-c",
+                f'mcp_servers.{MCP_SERVER_NAME}.env.LAB_MCP_TOOL_PROFILE="gold_free"',
+                "-c",
+                f'mcp_servers.{MCP_SERVER_NAME}.env_vars=["LAB_API_URL","LAB_API_TOKEN","LAB_PROJECT_ID","LAB_MCP_TOOL_PROFILE"]',
+                "-c",
+                f"mcp_servers.{MCP_SERVER_NAME}.enabled_tools={json.dumps(list(_GOLD_FREE_TOOL_LIST))}",
+                "-c",
+                'shell_environment_policy.inherit="core"',
+                prompt,
+            ]
         return [
             binary_path,
             "exec",
@@ -480,6 +569,13 @@ def _build_run_command(cli_name: str, binary_path: str, prompt: str, api_url: st
             prompt,
         ]
     if cli_name == "agy":
+        if gold_free:
+            raise ApiError(
+                409,
+                "gold_isolation_unsupported",
+                "Automated gold-free answering stage requires CLI-level tool/sandbox isolation (supported by claude and codex); "
+                "for agy, run question_gen or supply an existing run_id to answer_score.",
+            )
         return [binary_path, "-p", prompt]
     raise ApiError(400, "bad_request", f"unsupported CLI: {cli_name}")
 
@@ -489,6 +585,9 @@ def _build_stage_commands(
     binary_path: str,
     project_id: uuid.UUID,
     api_url: str,
+    *,
+    work_dir: Path | None = None,
+    mcp_config_path: Path | None = None,
 ) -> list[tuple[str, list[str]]]:
     """Build isolated fresh-context CLI subprocess commands so answering never shares context with gold creation."""
     if req.workflow == "question_gen":
@@ -497,12 +596,34 @@ def _build_stage_commands(
         if req.run_id is not None:
             return [("judge", _build_run_command(req.cli, binary_path, _build_judge_prompt(req, project_id), api_url))]
         return [
-            ("answer", _build_run_command(req.cli, binary_path, _build_answer_only_prompt(req, project_id), api_url, gold_free=True)),
+            (
+                "answer",
+                _build_run_command(
+                    req.cli,
+                    binary_path,
+                    _build_answer_only_prompt(req, project_id),
+                    api_url,
+                    gold_free=True,
+                    work_dir=work_dir,
+                    mcp_config_path=mcp_config_path,
+                ),
+            ),
             ("judge", _build_run_command(req.cli, binary_path, _build_judge_prompt(req, project_id, use_latest_if_missing=True), api_url)),
         ]
     return [
         ("question_gen", _build_run_command(req.cli, binary_path, _build_question_gen_prompt(req, project_id), api_url)),
-        ("answer", _build_run_command(req.cli, binary_path, _build_answer_only_prompt(req, project_id), api_url, gold_free=True)),
+        (
+            "answer",
+            _build_run_command(
+                req.cli,
+                binary_path,
+                _build_answer_only_prompt(req, project_id),
+                api_url,
+                gold_free=True,
+                work_dir=work_dir,
+                mcp_config_path=mcp_config_path,
+            ),
+        ),
         ("judge", _build_run_command(req.cli, binary_path, _build_judge_prompt(req, project_id, use_latest_if_missing=True), api_url)),
     ]
 
@@ -597,6 +718,30 @@ def _pgid_alive(pgid: int) -> bool:
         return True
     except (ProcessLookupError, OSError):
         return False
+
+
+def _terminate_pgid(pgid: int, grace_s: float = 0.5) -> bool:
+    """Terminate an orphaned process group; returns True iff no processes remain in pgid."""
+    if pgid <= 0:
+        return True
+    if not _pgid_alive(pgid):
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+    deadline = time.monotonic() + max(0.05, grace_s)
+    while _pgid_alive(pgid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    if _pgid_alive(pgid):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError, OSError):
+            pass
+        kill_wait = time.monotonic() + 0.5
+        while _pgid_alive(pgid) and time.monotonic() < kill_wait:
+            time.sleep(0.02)
+    return not _pgid_alive(pgid)
 
 
 def _terminate_and_reap(proc: subprocess.Popen[Any], grace_s: float = 1.0) -> Optional[int]:
@@ -712,7 +857,14 @@ def _is_cancel_requested(job_id: str, state_dir: Path | None = None) -> bool:
         job = _RUNS.get(job_id)
         if job and job.get("cancel_requested"):
             return True
-    if _with_shared_state(lambda jobs: bool((jobs.get(job_id) or {}).get("cancel_requested")), write=False, state_dir=state_dir):
+    try:
+        shared_cancel = bool(
+            _with_shared_state(lambda jobs: bool((jobs.get(job_id) or {}).get("cancel_requested")), write=False, state_dir=state_dir)
+        )
+    except ApiError as exc:
+        logger.warning("cli_runner cancel state poll failed: %s", exc.code)
+        return False
+    if shared_cancel:
         with _RUNS_LOCK:
             if job_id in _RUNS:
                 _RUNS[job_id]["cancel_requested"] = True
@@ -730,7 +882,10 @@ def _update_job(job_id: str, state_dir: Path | None = None, **fields: Any) -> No
         if job_id in jobs:
             jobs[job_id].update(fields)
 
-    _with_shared_state(_mutate, write=True, state_dir=state_dir)
+    try:
+        _with_shared_state(_mutate, write=True, state_dir=state_dir)
+    except ApiError as exc:
+        logger.warning("cli_runner shared state update failed: %s", exc.code)
 
 
 def _run_single_stage(
@@ -743,6 +898,7 @@ def _run_single_stage(
     lines: deque[str],
     total_bytes: int,
     state_dir: Path | None = None,
+    work_dir: Path | None = None,
 ) -> tuple[bool, bool, Optional[int], int]:
     """Execute one isolated CLI subprocess up to ``deadline``. Returns (cancelled, timed_out, returncode, total_bytes)."""
     proc: Optional[subprocess.Popen[bytes]] = None
@@ -753,7 +909,7 @@ def _run_single_stage(
 
         proc = subprocess.Popen(
             cmd,
-            cwd=str(REPO_ROOT),
+            cwd=str(work_dir or REPO_ROOT),
             env=env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
@@ -763,6 +919,7 @@ def _run_single_stage(
         with _RUNS_LOCK:
             _ACTIVE_PROCS[job_id] = proc
             early_cancel = bool(_RUNS.get(job_id, {}).get("cancel_requested"))
+        _update_job(job_id, state_dir, child_pgid=proc.pid)
         if early_cancel or _is_cancel_requested(job_id, state_dir):
             _terminate_and_reap(proc)
             return True, False, None, total_bytes
@@ -893,6 +1050,7 @@ def _run_single_stage(
                     pass
         with _RUNS_LOCK:
             _ACTIVE_PROCS.pop(job_id, None)
+        _update_job(job_id, state_dir, child_pgid=None)
 
 
 def _run_subprocess_worker(
@@ -902,6 +1060,7 @@ def _run_subprocess_worker(
     timeout_s: float,
     secret_token: Optional[str],
     state_dir: Path | None = None,
+    gold_free_dir: Path | None = None,
 ) -> None:
     stages: list[tuple[str, list[str]]] = (
         [("run", cmd_or_stages)] if cmd_or_stages and isinstance(cmd_or_stages[0], str) else list(cmd_or_stages)  # type: ignore[arg-type]
@@ -917,16 +1076,20 @@ def _run_subprocess_worker(
                 marker = f"--- [stage: {stage_name}] ---"
                 total_bytes = _append_redacted_line(marker.encode("utf-8"), lines, total_bytes, secret_token)
                 _update_job(job_id, state_dir, output_tail=list(lines), summary=f"stage {stage_name}...")
+            is_answer_stage = stage_name == "answer"
+            stage_env = {**env, "LAB_MCP_TOOL_PROFILE": "gold_free"} if is_answer_stage else env
+            stage_work_dir = gold_free_dir if is_answer_stage else None
             cancelled, timed_out, rc, total_bytes = _run_single_stage(
                 job_id,
                 stage_cmd,
-                env,
+                stage_env,
                 deadline,
                 timeout_s,
                 secret_token,
                 lines,
                 total_bytes,
                 state_dir=state_dir,
+                work_dir=stage_work_dir,
             )
             if cancelled:
                 _update_job(
@@ -1000,6 +1163,8 @@ def _run_subprocess_worker(
                 finished_at=time.monotonic(),
                 finished_epoch=time.time(),
             )
+        if gold_free_dir is not None:
+            shutil.rmtree(gold_free_dir, ignore_errors=True)
 
 
 def _do_install_mcp(
@@ -1018,7 +1183,10 @@ def _do_install_mcp(
     if not binary:
         raise ApiError(409, "cli_not_installed", f"Local CLI '{req.cli}' was not found on PATH")
     cmd = _install_command(req.cli, binary, api_url)
-    cp = subprocess.run(cmd, cwd=str(REPO_ROOT), env=_build_base_env(), capture_output=True, text=True, timeout=15, check=False)
+    run_env = _build_base_env()
+    if codex_home is not None:
+        run_env["CODEX_HOME"] = str(codex_home)
+    cp = subprocess.run(cmd, cwd=str(REPO_ROOT), env=run_env, capture_output=True, text=True, timeout=15, check=False)
     combined = redact_cli_output(((cp.stdout or "") + "\n" + (cp.stderr or "")).strip())
     if cp.returncode != 0:
         raise ApiError(502, "mcp_install_failed", f"{req.cli} mcp add failed with code {cp.returncode}", details={"output": combined[:1000]})
@@ -1026,7 +1194,7 @@ def _do_install_mcp(
     if req.cli == "codex":
         _ensure_codex_env_vars(MCP_SERVER_NAME, codex_home=codex_home)
         extra_note = ' (env_vars forwarding configured for ["LAB_API_URL", "LAB_API_TOKEN", "LAB_PROJECT_ID"])'
-    registered = _probe_mcp_registered(req.cli, binary)
+    registered = _probe_mcp_registered(req.cli, binary, env=run_env)
     return {
         "cli": req.cli,
         "installed": True,
@@ -1057,53 +1225,66 @@ def _do_start_run(
     if not binary:
         raise ApiError(409, "cli_not_installed", f"Local CLI '{req.cli}' was not found on PATH")
 
-    job_id = str(uuid.uuid4())
-    started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    started_epoch = time.time()
-    job_record = {
-        "job_id": job_id,
-        "project_id": str(project_id),
-        "cli": req.cli,
-        "workflow": req.workflow,
-        "logical_id": req.logical_id,
-        "revision": req.revision,
-        "status": "running",
-        "cancel_requested": False,
-        "owner_pid": os.getpid(),
-        "owner_worker_id": _WORKER_ID,
-        "exit_code": None,
-        "started_epoch": started_epoch,
-        "finished_epoch": None,
-        "started_at": started_iso,
-        "output_tail": [],
-        "summary": "running",
-    }
-
-    def _allocate_slot(jobs: dict[str, dict[str, Any]]) -> dict[str, Any]:
-        active = sum(1 for j in jobs.values() if j.get("status") in ACTIVE_JOB_STATUSES)
-        if active >= MAX_CONCURRENT_RUNS:
-            raise ApiError(429, "too_many_cli_runs", f"At most {MAX_CONCURRENT_RUNS} local CLI runs may execute concurrently")
-        if len(jobs) >= MAX_STORED_RUNS:
-            for old_id in [k for k, v in jobs.items() if v.get("status") not in ACTIVE_JOB_STATUSES][: len(jobs) - MAX_STORED_RUNS + 1]:
-                jobs.pop(old_id, None)
-        jobs[job_id] = dict(job_record)
-        return dict(jobs[job_id])
-
-    persisted = _with_shared_state(_allocate_slot, write=True, state_dir=state_dir)
-    with _RUNS_LOCK:
-        _RUNS[job_id] = {**persisted, "started_monotonic": time.monotonic(), "finished_at": None}
-
+    # Validate stage support synchronously (e.g. fail closed on CLIs that cannot isolate gold-free answering).
     stages = _build_stage_commands(req, binary, project_id, api_url)
-    cmd_or_stages: Any = stages[0][1] if len(stages) == 1 else stages
-    env = _build_cli_env(api_url, token, project_id)
+    gold_free_dir: Path | None = None
+    try:
+        if any(name == "answer" for name, _ in stages):
+            gold_free_dir = Path(tempfile.mkdtemp(prefix="lab-gold-free-"))
+            mcp_cfg = _write_gold_free_mcp_config(gold_free_dir, api_url)
+            stages = _build_stage_commands(req, binary, project_id, api_url, work_dir=gold_free_dir, mcp_config_path=mcp_cfg)
 
-    t = threading.Thread(
-        target=_run_subprocess_worker,
-        args=(job_id, cmd_or_stages, env, req.timeout_seconds, token, state_dir),
-        daemon=True,
-    )
-    t.start()
-    return _snapshot_job(persisted)
+        job_id = str(uuid.uuid4())
+        started_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        started_epoch = time.time()
+        job_record = {
+            "job_id": job_id,
+            "project_id": str(project_id),
+            "cli": req.cli,
+            "workflow": req.workflow,
+            "logical_id": req.logical_id,
+            "revision": req.revision,
+            "status": "running",
+            "cancel_requested": False,
+            "owner_pid": os.getpid(),
+            "owner_worker_id": _WORKER_ID,
+            "child_pgid": None,
+            "exit_code": None,
+            "started_epoch": started_epoch,
+            "finished_epoch": None,
+            "started_at": started_iso,
+            "output_tail": [],
+            "summary": "running",
+        }
+
+        def _allocate_slot(jobs: dict[str, dict[str, Any]]) -> dict[str, Any]:
+            active = sum(1 for j in jobs.values() if j.get("status") in ACTIVE_JOB_STATUSES)
+            if active >= MAX_CONCURRENT_RUNS:
+                raise ApiError(429, "too_many_cli_runs", f"At most {MAX_CONCURRENT_RUNS} local CLI runs may execute concurrently")
+            if len(jobs) >= MAX_STORED_RUNS:
+                for old_id in [k for k, v in jobs.items() if v.get("status") not in ACTIVE_JOB_STATUSES][: len(jobs) - MAX_STORED_RUNS + 1]:
+                    jobs.pop(old_id, None)
+            jobs[job_id] = dict(job_record)
+            return dict(jobs[job_id])
+
+        persisted = _with_shared_state(_allocate_slot, write=True, state_dir=state_dir)
+        with _RUNS_LOCK:
+            _RUNS[job_id] = {**persisted, "started_monotonic": time.monotonic(), "finished_at": None}
+
+        cmd_or_stages: Any = stages[0][1] if len(stages) == 1 else stages
+        env = _build_cli_env(api_url, token, project_id)
+
+        t = threading.Thread(
+            target=_run_subprocess_worker,
+            args=(job_id, cmd_or_stages, env, req.timeout_seconds, token, state_dir, gold_free_dir),
+            daemon=True,
+        )
+        t.start()
+        return _snapshot_job(persisted)
+    except Exception:
+        if gold_free_dir is not None:
+            shutil.rmtree(gold_free_dir, ignore_errors=True)
+        raise
 
 
 def _do_list_runs(conn: psycopg.Connection, actor_id: uuid.UUID, project_id: uuid.UUID, state_dir: Path | None = None) -> dict[str, Any]:
