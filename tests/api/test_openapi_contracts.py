@@ -102,6 +102,8 @@ class OpenApiSchemaStructureTests(unittest.TestCase):
             "/api/v1/benchmarks/{logical_id}/revisions/{revision}/baseline-run",
             "/api/v1/benchmarks/{logical_id}/revisions/{revision}/method-runs",
             "/api/v1/runs/{run_id}/judge-runs",
+            "/api/v1/runs/{run_id}/judge-tasks",
+            "/api/v1/runs/{run_id}/judge-verdicts",
             "/api/v1/benchmarks/{logical_id}/revisions/{revision}/questions/review",
             "/api/v1/benchmarks/{logical_id}/revisions/{revision}/fact-scopes",
             "/api/v1/benchmarks/{logical_id}/revisions/{revision}/export",

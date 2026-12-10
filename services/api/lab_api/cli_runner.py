@@ -262,17 +262,20 @@ def _build_skill_prompt(req: StartCliRunRequest, project_id: uuid.UUID) -> str:
     if req.workflow == "answer_score":
         return (
             common
-            + f"Workflow: Answer Parsing & Scoring (`doc-eval-answer-score`). Call lab_get_skill(skill_id='doc-eval-answer-score'), "
-            f"run answering/submission (method_name={req.method_name!r}) or use target run_id if provided, start semantic judge "
-            f"after lab_estimate_run(phase='judge'), re-judge errors if rejudge_eligible_errors > 0, and fetch final metrics with "
-            f"lab_get_run_results + lab_get_submission_details.\n"
+            + f"Workflow: Answer Parsing & CLI-Native Scoring (`doc-eval-answer-score`, ZERO backend API key required for judge). "
+            f"Call lab_get_skill(skill_id='doc-eval-answer-score'). Ensure there is a submitted run (use target run_id={req.run_id} if given, "
+            f"otherwise export gold-free questions with lab_export_questions, answer from parsed pages or run lab_run_baseline / lab_submit_answers with method_name={req.method_name!r}). "
+            f"Then run CLI-native judging WITHOUT LAB_GEN_API_KEY: call lab_get_judge_tasks(run_id=...), carefully judge every task yourself following system_prompt "
+            f"(copying exact verbatim answer_span substrings from <answer>), submit verdicts via lab_submit_judge_verdicts(run_id=..., judge_model='cli:{req.cli}', verdicts=[...]), "
+            f"re-judge errors if rejudge_eligible_errors > 0 via judge_errors_only=true, and fetch final metrics with lab_get_run_results + lab_get_submission_details.\n"
             + notes_line
         )
     return (
         common
-        + f"Workflow: End-to-End Pipeline (`doc-eval-question-gen` then `doc-eval-answer-score`). "
+        + f"Workflow: End-to-End Pipeline (`doc-eval-question-gen` then CLI-native `doc-eval-answer-score`). "
         f"First read and execute `doc-eval-question-gen` ({req.question_count} questions -> validate -> freeze), then read and execute "
-        f"`doc-eval-answer-score` (method_name={req.method_name!r} -> judge -> lab_get_run_results) and report all IDs and per-metric scores.\n"
+        f"`doc-eval-answer-score` (method_name={req.method_name!r} -> lab_get_judge_tasks -> CLI-native lab_submit_judge_verdicts(judge_model='cli:{req.cli}') "
+        f"with ZERO backend API key required -> lab_get_run_results) and report all IDs and per-metric scores.\n"
         + notes_line
     )
 
