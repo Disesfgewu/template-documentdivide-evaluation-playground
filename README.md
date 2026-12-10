@@ -2,7 +2,8 @@
 
 本專案已將 **PDF 文件問答出題、自動化驗證、外部系統作答提交、逐行引文查證與語義裁判評分** 完整封裝為 **Skills over MCP（Model Context Protocol `2025-03-26`）**：
 
-- **不需要使用者手動撰寫或上傳 MCP / Skills**：專案內建 `scripts/mcp-server.sh`、`POST /api/v1/mcp`、29 個型別化 MCP 工具（附標準 `annotations`）與 3 套核心 Workflow Skills（[`doc-eval-question-gen`](skills/doc-eval-question-gen/SKILL.md)、[`doc-eval-answer-score`](skills/doc-eval-answer-score/SKILL.md)、[`doc-eval-workspace`](skills/doc-eval-workspace/SKILL.md)）。
+- **不需要使用者手動撰寫或上傳 MCP / Skills**：專案內建 `scripts/mcp-server.sh`、`POST /api/v1/mcp`、31 個型別化 MCP 工具（附標準 `annotations`）與 3 套核心 Workflow Skills（[`doc-eval-question-gen`](skills/doc-eval-question-gen/SKILL.md)、[`doc-eval-answer-score`](skills/doc-eval-answer-score/SKILL.md)、[`doc-eval-workspace`](skills/doc-eval-workspace/SKILL.md)）。
+- **免後端 API Key 直接用 CLI Agent Judge 評分**：`doc-eval-answer-score` 預設透過 `lab_get_judge_tasks` + `lab_submit_judge_verdicts` 直接由本機登入的 **Claude Code / Codex / AGY** 判讀評分（後端以確定性程式碼驗證 `answer_span`、數字與事實範圍後寫入分數），不依賴 `LAB_GEN_API_KEY`。
 - **前端一鍵安裝、自動呼叫本地 CLI、自動產出報表**：使用者只需開啟 Web 前端的 **MCP & Skills** 控制中心，點選「**一鍵安裝 MCP**」自動註冊本機 **Claude Code / Codex / AGY** CLI，上傳 PDF 或答案檔即可由後端安全驅動本地 CLI 自動跑完整套出題與評分流水線，並在報表中心直接檢視或下載 Markdown / JSON 評分報告。
 
 ---

@@ -907,7 +907,7 @@ export function McpSkillsPanel({
         {selectedWorkflow === "answer_score" && (
           <div style={{ marginTop: "0.55rem" }}>
             <label htmlFor="autorun-answers-jsonl" style={{ display: "block", fontWeight: 600 }}>
-              答案檔內容（選填，<code>lab-submission-1</code> JSONL；留空則由 CLI 依題庫執行方法並評分）
+              答案檔內容（選填，<code>lab-submission-1</code> JSONL；留空則由 CLI 依題庫執行方法，並直接由本地 CLI Agent 免 API Key 完成語義評分）
             </label>
             <textarea
               id="autorun-answers-jsonl"

@@ -129,6 +129,21 @@ def _req_str(args: dict[str, Any], key: str, max_len: int = 128) -> str:
     return s
 
 
+def _opt_str(args: dict[str, Any], key: str, max_len: int = 128) -> Optional[str]:
+    if key not in args or args[key] is None or args[key] == "":
+        return None
+    return _req_str(args, key, max_len=max_len)
+
+
+def _opt_bool(args: dict[str, Any], key: str) -> Optional[bool]:
+    if key not in args or args[key] is None:
+        return None
+    val = args[key]
+    if not isinstance(val, bool):
+        raise LabApiClientError(400, "bad_request", f"{key} must be a boolean")
+    return val
+
+
 # ---------------------------------------------------------------------------
 # Workspace & Skills
 # ---------------------------------------------------------------------------
@@ -584,6 +599,45 @@ async def _handle_start_judge_run(ctx: ToolCallContext, args: dict[str, Any]) ->
     return data
 
 
+async def _handle_get_judge_tasks(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    run_id = _req_uuid(args, "run_id")
+    only_errors = _opt_bool(args, "judge_errors_only")
+    params: dict[str, Any] = {"project_id": project_id}
+    if only_errors is not None:
+        params["judge_errors_only"] = "true" if only_errors else "false"
+    _, data = await ctx.client.request(
+        "GET",
+        f"/api/v1/runs/{run_id}/judge-tasks",
+        token=ctx.token,
+        params=params,
+    )
+    return data
+
+
+async def _handle_submit_judge_verdicts(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
+    project_id = ctx.project_id(args)
+    run_id = _req_uuid(args, "run_id")
+    raw_verdicts = args.get("verdicts")
+    if not isinstance(raw_verdicts, list):
+        raise LabApiClientError(400, "bad_request", "verdicts must be a list of judge verdict objects")
+    body: dict[str, Any] = {
+        "judge_model": _opt_str(args, "judge_model", 128) or "cli:agent",
+        "verdicts": raw_verdicts,
+    }
+    only_errors = _opt_bool(args, "judge_errors_only")
+    if only_errors is not None:
+        body["judge_errors_only"] = only_errors
+    _, data = await ctx.client.request(
+        "POST",
+        f"/api/v1/runs/{run_id}/judge-verdicts",
+        token=ctx.token,
+        params={"project_id": project_id},
+        json_body=body,
+    )
+    return data
+
+
 async def _handle_get_run_results(ctx: ToolCallContext, args: dict[str, Any]) -> dict[str, Any]:
     run_id = _req_uuid(args, "run_id")
     params: dict[str, Any] = {}
@@ -1031,8 +1085,46 @@ def build_tool_registry() -> dict[str, ToolSpec]:
             annotations=_WRITE,
         ),
         ToolSpec(
+            name="lab_get_judge_tasks",
+            description="Fetch per-question judge prompts, gold facts, claims, and verified source passages for a run so a local CLI agent (Claude/Codex/AGY) can judge directly with ZERO backend API key.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["run_id"],
+                "properties": {
+                    "project_id": _proj_prop(),
+                    "run_id": {"type": "string", "description": "Run UUID"},
+                    "judge_errors_only": {"type": "boolean", "default": False},
+                },
+            },
+            handler=_handle_get_judge_tasks,
+            annotations=_RO,
+        ),
+        ToolSpec(
+            name="lab_submit_judge_verdicts",
+            description="Submit JSON verdicts evaluated by a local CLI agent (Claude/Codex/AGY) without LAB_GEN_API_KEY; backend deterministically verifies spans/numbers/scopes and writes official question_scores.",
+            input_schema={
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["run_id", "verdicts"],
+                "properties": {
+                    "project_id": _proj_prop(),
+                    "run_id": {"type": "string", "description": "Run UUID"},
+                    "judge_model": {"type": "string", "default": "cli:agent", "description": "Identifier such as cli:claude, cli:codex, cli:agy"},
+                    "judge_errors_only": {"type": "boolean", "default": False},
+                    "verdicts": {
+                        "type": "array",
+                        "description": "One entry per judge task with call_id (or question_key) and facts/claims JSON (or raw verdict_text)",
+                        "items": {"type": "object"},
+                    },
+                },
+            },
+            handler=_handle_submit_judge_verdicts,
+            annotations=_WRITE,
+        ),
+        ToolSpec(
             name="lab_start_judge_run",
-            description="Queue an LLM semantic judge evaluation on a finished run (supports judge_errors_only=true).",
+            description="(Server-worker fallback requiring LAB_GEN_API_KEY) Queue a background LLM judge job on a finished run.",
             input_schema={
                 "type": "object",
                 "additionalProperties": False,

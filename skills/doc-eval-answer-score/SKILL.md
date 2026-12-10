@@ -8,6 +8,8 @@ mcp_tools:
   - lab_get_submission_format
   - lab_submit_answers
   - lab_list_submissions
+  - lab_get_judge_tasks
+  - lab_submit_judge_verdicts
   - lab_run_baseline
   - lab_run_answering_method
   - lab_estimate_run
@@ -28,8 +30,8 @@ steps:
   - Export participant-safe questions via lab_export_questions and inspect format rules via lab_get_submission_format.
   - Produce or collect answers in lab-submission-1 JSONL (or structured answers array) and submit via lab_submit_answers.
   - Inspect rule-based retrieval scores and quote verification (source_checks) via lab_get_run_results.
-  - Estimate judge cost via lab_estimate_run(phase="judge", run_id=...), trigger lab_start_judge_run, and poll lab_get_job.
-  - If rejudge_eligible_errors > 0, retry only eligible judge errors via lab_start_judge_run(run_id=..., judge_errors_only=true).
+  - Fetch judge tasks via lab_get_judge_tasks(run_id=...), evaluate each task using your own CLI model following system_prompt & verdict_schema, and submit via lab_submit_judge_verdicts(run_id=..., judge_model="cli:<your-cli>", verdicts=[...]) (ZERO LAB_GEN_API_KEY required).
+  - If rejudge_eligible_errors > 0, retry only eligible errors via lab_get_judge_tasks(run_id=..., judge_errors_only=true) + lab_submit_judge_verdicts(..., judge_errors_only=true). (Only use lab_estimate_run + lab_start_judge_run if explicitly asked to run the backend API-key worker.)
   - Inspect per-question answers, quote matches, and downgrades via lab_get_submission_details, compare runs via lab_compare_runs, and optionally record append-only reviews via lab_submit_run_reviews.
 ---
 
@@ -53,11 +55,11 @@ Use this Skill after a benchmark is `frozen` to evaluate either an external agen
    - Call `lab_submit_answers` with either `file_content` (JSONL) or `answers` (structured list) plus `method_name`.
    - The backend validates every line, verifies quotes against the parsed PDF pages, and immediately computes `recall_at_k`, `complete_at_k`, and `localization_precision`.
    - Alternatively, run built-in methods via `lab_run_baseline` or `lab_run_answering_method`.
-4. **Run Semantic Judge & Re-judge Errors**:
-   - Call `lab_estimate_run(logical_id=..., phase="judge", run_id=...)`.
-   - Call `lab_start_judge_run(run_id=..., model=...)` and poll `lab_get_job(job_id=...)`.
+4. **Run CLI-Native Semantic Judge (Zero API Key) & Re-judge Errors**:
+   - **Default (No `LAB_GEN_API_KEY` required)**: Call `lab_get_judge_tasks(run_id=...)` to fetch the fixed `system_prompt`, `verdict_schema`, and per-question `tasks` (`user_prompt` with gold facts, answer, claims, and verified cited hits). Evaluate each task directly with your CLI agent's own reasoning (copying verbatim `answer_span` substrings from `<answer>` when marking `"stated"` or `"contradicted"`), then submit via `lab_submit_judge_verdicts(run_id=..., judge_model="cli:<claude|codex|agy>", verdicts=[...])`. The backend deterministically verifies spans/numbers/fact-scopes and records official `question_scores`.
    - Call `lab_get_run_results(run_id=...)` to inspect `metrics`, `source_checks`, and `judge.rejudge_eligible_errors`.
-   - If `rejudge_eligible_errors > 0`, call `lab_start_judge_run(run_id=..., judge_errors_only=true)` using the same model.
+   - If `rejudge_eligible_errors > 0`, call `lab_get_judge_tasks(run_id=..., judge_errors_only=true)` and submit fixes via `lab_submit_judge_verdicts(..., judge_model="cli:<same-cli>", judge_errors_only=true)`.
+   - *(Optional backend worker fallback)*: Only use `lab_estimate_run(phase="judge")` + `lab_start_judge_run` + `lab_get_job` when the server has `LAB_GEN_API_KEY` configured and remote worker execution is desired.
 5. **Inspect Details, Compare & Review**:
    - Inspect per-question answers, matched/unmatched quotes, and score downgrades with `lab_get_submission_details(run_id=...)`.
    - Compare multiple methods side by side using `lab_compare_runs(run_ids=[...])`.

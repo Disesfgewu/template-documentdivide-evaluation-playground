@@ -185,6 +185,37 @@ class McpHttpEndpointTests(unittest.TestCase):
             self.assertFalse(judge_res.json()["result"]["isError"])
             self.assertTrue(mock_judge.call_args.args[4].judge_errors_only)
 
+        # 4) Zero-API-key CLI-native judge tools (lab_get_judge_tasks & lab_submit_judge_verdicts)
+        with patch(
+            "lab_api.benchmark_method._get_judge_tasks_op",
+            return_value={"run_id": run_id, "task_count": 1, "tasks": [{"call_id": "j0001"}]},
+        ) as mock_tasks:
+            tasks_res = self._rpc("tools/call", {"name": "lab_get_judge_tasks", "arguments": {"run_id": run_id}})
+            self.assertEqual(tasks_res.status_code, 200)
+            self.assertFalse(tasks_res.json()["result"]["isError"], tasks_res.text)
+            self.assertEqual(tasks_res.json()["result"]["structuredContent"]["task_count"], 1)
+            self.assertEqual(mock_tasks.call_args.args[3], self.project_id)
+
+        with patch(
+            "lab_api.benchmark_method._submit_judge_verdicts_op",
+            return_value={"run_id": run_id, "evaluation_id": str(uuid.uuid4()), "judge_model": "cli:codex", "submitted_verdicts": 1},
+        ) as mock_submit:
+            sub_res = self._rpc(
+                "tools/call",
+                {
+                    "name": "lab_submit_judge_verdicts",
+                    "arguments": {
+                        "run_id": run_id,
+                        "judge_model": "cli:codex",
+                        "verdicts": [{"call_id": "j0001", "facts": [], "claims": []}],
+                    },
+                },
+            )
+            self.assertEqual(sub_res.status_code, 200)
+            self.assertFalse(sub_res.json()["result"]["isError"])
+            self.assertEqual(sub_res.json()["result"]["structuredContent"]["judge_model"], "cli:codex")
+            self.assertEqual(mock_submit.call_args.args[5].judge_model, "cli:codex")
+
     def test_token_never_leaks_on_downstream_error(self) -> None:
         with patch(
             "lab_api.workspace._workspace",
