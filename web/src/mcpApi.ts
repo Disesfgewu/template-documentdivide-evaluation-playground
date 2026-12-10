@@ -322,7 +322,7 @@ export type RunReportJson = {
   source_checks?: { total: number; found: number; not_found: number; page_without_text: number; excluded_from_judge: number } | null;
   judge?: { judged_questions: number; questions_with_a_contradicted_fact: number; rejudge_eligible_errors?: number; model: string; prompt_revision: string; limitation?: string } | null;
   reviews_summary?: { questions_reviewed: number; judge_mean: number | null; reviewed_mean: number | null } | null;
-  submission_items?: { question_id: string; answer_status: string; scores?: Record<string, { status: string; raw_value: number | null }> }[] | null;
+  submission_items?: { question_id: string; status: string; scores?: Record<string, { status: string; value: number | null; reason_codes?: string[] }> }[] | null;
   contains_gold: boolean;
 };
 
@@ -341,6 +341,14 @@ async function restRequest<T>(
     () => controller.abort(new DOMException("The operation timed out.", "TimeoutError")),
     opts.timeoutMs ?? DEFAULT_REQUEST_TIMEOUT_MS,
   );
+  const onExternalAbort = () => controller.abort(opts.signal?.reason);
+  if (opts.signal) {
+    if (opts.signal.aborted) {
+      controller.abort(opts.signal.reason);
+    } else {
+      opts.signal.addEventListener("abort", onExternalAbort, { once: true });
+    }
+  }
   const headers: Record<string, string> = {};
   if (token) headers.Authorization = `Bearer ${token}`;
   if (projectId && validateUuid(projectId)) headers["X-Project-Id"] = projectId;
@@ -351,7 +359,7 @@ async function restRequest<T>(
       method,
       headers,
       body: jsonBody !== undefined ? JSON.stringify(jsonBody) : undefined,
-      signal: opts.signal ?? controller.signal,
+      signal: controller.signal,
     });
     const text = await res.text();
     if (!res.ok) {
@@ -372,6 +380,7 @@ async function restRequest<T>(
     return { ok: false, error: { message: sanitizeErrorMessage(`請求失敗（${msg}）`, token), code: "network_error" } };
   } finally {
     clearTimeout(timeoutId);
+    opts.signal?.removeEventListener("abort", onExternalAbort);
   }
 }
 

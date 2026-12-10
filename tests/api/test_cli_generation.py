@@ -6,6 +6,7 @@ import sys
 import unittest
 import uuid
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 _REPO = Path(__file__).resolve().parents[2]
@@ -224,6 +225,38 @@ class CliGenerationApiTests(unittest.TestCase):
             )
             self.assertEqual(r_vs.status_code, 201, r_vs.text)
             self.assertEqual(r_vs.json()["counts"]["pass"], 1)
+
+    def test_make_build_calls_advances_variant_for_cli_native_succeeded_jobs(self) -> None:
+        from lab_api import generate_questions
+
+        queries: list[str] = []
+
+        class _FakeConn:
+            def execute(self, sql: str, params=()):
+                queries.append(sql)
+                cur = MagicMock()
+                if "SELECT requested_general" in sql:
+                    cur.fetchone.return_value = (2, 0, 0)
+                elif "SELECT quota_bucket" in sql:
+                    cur.fetchall.return_value = [("general", 1)]
+                elif "SELECT count(DISTINCT g.job_id)" in sql:
+                    cur.fetchone.return_value = (2,)
+                return cur
+
+        pages = {1: [SimpleNamespace(evidence_id=uuid.uuid4(), normalized_content="Clean evidence text on page 1.")]}
+        fake_call = MagicMock()
+        with (
+            patch("lab_api.generate_questions.load_clean_pages", return_value=(1, pages, uuid.uuid4())),
+            patch("lab_api.generate_questions.build_page_call", return_value=fake_call) as mock_bpc,
+        ):
+            build_calls = generate_questions.make_build_calls()
+            calls = build_calls(_FakeConn(), self.project_id, self.bench_id)
+
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(mock_bpc.call_args.args[4], 2)
+        base_sql = next(q for q in queries if "SELECT count(DISTINCT g.job_id)" in q)
+        self.assertIn("g.pricing_revision = 'cli-native'", base_sql)
+        self.assertIn("j.status::text = 'succeeded'", base_sql)
 
 
 if __name__ == "__main__":
